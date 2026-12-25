@@ -42,6 +42,30 @@ class ManifestTest(TempDirTest):
         self.assertTrue(mf.compare(m, mf.load_manifest(root)).ok())
         self.assertTrue(mf.compare(m, mf.build_manifest(root, volume_root=True)).ok())
 
+    def test_save_does_not_follow_a_preexisting_temp_symlink(self) -> None:
+        root = self.build_tree()
+        note = Path(self.write("note", "keep"))
+        metadata = Path(root, ".finvault")
+        metadata.mkdir()
+        link = metadata / "manifest.json.tmp"
+        link.symlink_to(note)
+        manifest = mf.build_manifest(root, volume_root=True)
+        mf.save_manifest(root, manifest)
+        self.assertEqual(note.read_text(), "keep")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(mf.load_manifest(root), manifest)
+
+    def test_save_refuses_a_linked_metadata_folder(self) -> None:
+        root = self.build_tree()
+        outside = Path(self.tmp, "elsewhere")
+        outside.mkdir()
+        Path(root, ".finvault").symlink_to(outside)
+        with self.assertRaises(FinvaultError) as ctx:
+            mf.save_manifest(root, mf.Manifest())
+        self.assertIn("symlink", ctx.exception.message)
+        self.assertTrue(ctx.exception.hint)
+        self.assertEqual(os.listdir(outside), [])
+
     def test_a_folder_that_cant_be_read_fails_the_walk(self) -> None:
         root = self.build_tree()
         os.chmod(self.path("root", "history"), 0o000)

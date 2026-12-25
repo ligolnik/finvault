@@ -6,16 +6,18 @@ import io
 import json
 import os
 import stat
+import sys
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from finvault import cli, vault
+from finvault import cli, manifest, vault
 from finvault.config import Config, Folder
 from finvault.errors import EXIT_BUSY, EXIT_MISMATCH, FinvaultError
-from finvault.platform import Attached, Process, Terminal
+from finvault.platform import Attached, MacPlatform, Process, Terminal
 from tests.helpers import FakePlatform, TempDirTest, fake_deps, make_config
 
 
@@ -160,6 +162,277 @@ class InitMigrateTest(VaultTestBase):
         self.assertEqual(mode(str(out.data["archive"])), 0o600)
         archive_call = next(c for c in platform.calls if c[0] == "archive")
         self.assertEqual(archive_call[2:], tuple(f.path + ".plain" for f in cfg.folders))
+
+
+class MigrationSafetyTest(VaultTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg = self.vault_config(sweep=False)
+        self.platform = FakePlatform()
+        self.deps = fake_deps(self.platform)
+        self.docs = Path(self.cfg.folder("docs").path)
+        (self.docs / "link.csv").unlink()
+        self.plain = self.docs.with_suffix(".plain")
+        self.image = Path(self.cfg.image_path(self.cfg.folder("docs")))
+        self.content = self.image / "content"
+        vault.init(self.cfg, self.deps, "docs")
+
+    def migrate(self) -> vault.Outcome:
+        return vault.migrate(self.cfg, self.deps, "docs")
+
+    def assert_retry_succeeds(self) -> None:
+        try:
+            outcome = self.migrate()
+        except FinvaultError as exc:
+            self.fail(f"retry exited {exc.exit_code} with {exc.details}")
+        self.assertEqual(outcome.exit_code, 0)
+
+    def test_migrate_protects_image_edits_after_rollback(self) -> None:
+        self.migrate()
+        (self.docs / "report.txt").write_text("only in the image")
+        vault.lock(self.cfg, self.deps)
+        self.docs.rmdir()
+        self.plain.rename(self.docs)
+        self.assertFalse(vault.init(self.cfg, self.deps, "docs").data["created"])
+        self.platform.calls.clear()
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("already holds a migrated copy", ctx.exception.message)
+        self.assertIn("rename it aside", ctx.exception.hint)
+        self.assertIn("finvault init docs", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertEqual(self.platform.mounts, {})
+        self.assertTrue((self.content / ".finvault/migration-complete").is_file())
+        self.assertEqual((self.content / "report.txt").read_text(), "only in the image")
+        self.assertEqual((self.docs / "report.txt").read_text(), "report a")
+        self.image.rename(self.image.with_suffix(".previous"))
+        self.assertTrue(vault.init(self.cfg, self.deps, "docs").data["created"])
+        self.assertEqual(self.migrate().exit_code, 0)
+
+    def test_migrate_protects_a_legacy_image_with_only_a_manifest(self) -> None:
+        (self.content / "report.txt").write_text("only in the image")
+        manifest.save_manifest(str(self.content), manifest.build_manifest(str(self.docs)))
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("finvault init docs", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertEqual((self.content / "report.txt").read_text(), "only in the image")
+
+    def test_completion_marker_protects_an_image_even_if_the_manifest_is_missing(self) -> None:
+        (self.content / ".finvault").mkdir()
+        (self.content / ".finvault/migration-complete").touch()
+        (self.content / "report.txt").write_text("only in the image")
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("already holds a migrated copy", ctx.exception.message)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertEqual((self.content / "report.txt").read_text(), "only in the image")
+
+    def test_migrate_checks_the_metadata_directory_before_copying(self) -> None:
+        outside = Path(self.tmp, "elsewhere")
+        outside.mkdir()
+        (self.content / ".finvault").symlink_to(outside)
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("symlink", ctx.exception.message)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_retry_removes_a_file_renamed_after_the_first_copy(self) -> None:
+        warnings: list[str] = []
+        self.deps.warn = warnings.append
+        (self.docs / "old").write_text("data")
+
+        def copy_then_rename(src: str, dst: str) -> None:
+            FakePlatform.rsync(self.platform, src, dst)
+            (self.docs / "old").rename(self.docs / "new")
+
+        with (
+            mock.patch.object(self.platform, "rsync", side_effect=copy_then_rename),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertFalse(self.plain.exists())
+        self.assertTrue((self.content / "old").exists())
+        self.assertFalse((self.content / ".finvault/migration-complete").exists())
+        self.assertEqual(warnings, [])
+        self.assert_retry_succeeds()
+        self.assertIn("unfinished", " ".join(warnings))
+        self.assertFalse((self.docs / "old").exists())
+        self.assertEqual((self.docs / "new").read_text(), "data")
+        self.assertEqual((self.plain / "new").read_text(), "data")
+
+    def test_an_edit_during_the_copy_stops_before_the_rename_and_a_retry_succeeds(self) -> None:
+        def copy_then_edit(src: str, dst: str, *, delete: bool = False) -> None:
+            FakePlatform.rsync(self.platform, src, dst, delete=delete)
+            with open(self.docs / "report.txt", "a") as fh:
+                fh.write(" edited")
+
+        with (
+            mock.patch.object(self.platform, "rsync", side_effect=copy_then_edit),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("changed during the copy", ctx.exception.message)
+        self.assertFalse(self.plain.exists())
+        self.assertFalse((self.content / ".finvault/manifest.json").exists())
+        self.assert_retry_succeeds()
+        self.assertEqual((self.docs / "report.txt").read_text(), "report a edited")
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs macOS rsync")
+    def test_real_rsync_refreshes_an_unfinished_copy_and_keeps_volume_entries(self) -> None:
+        (self.content / "stale").write_text("old")
+        events = self.content / ".fseventsd"
+        events.mkdir()
+        (events / "keep").touch()
+        # An earlier copy can have the same size and mtime but different contents.
+        stale = self.content / "report.txt"
+        stale.write_text("report b")
+        stamp = (self.docs / "report.txt").stat().st_mtime_ns
+        os.utime(stale, ns=(stamp, stamp))
+        with mock.patch.object(self.platform, "rsync", side_effect=MacPlatform().rsync):
+            self.assert_retry_succeeds()
+        self.assertFalse((self.docs / "stale").exists())
+        self.assertTrue((self.docs / ".fseventsd/keep").exists())
+        self.assertEqual((self.docs / "report.txt").read_text(), "report a")
+
+    def test_migrate_catches_an_edit_during_the_final_source_hash(self) -> None:
+        (self.docs / "a").write_text("v1")
+        (self.docs / "z").write_text("last")
+        original_hash = manifest.sha256_file
+        source_hashes = 0
+
+        def edit_earlier_file(path: str) -> str:
+            nonlocal source_hashes
+            source = self.plain if self.plain.exists() else self.docs
+            if Path(path) == source / "z":
+                source_hashes += 1
+                if source_hashes == 2:
+                    (source / "a").write_text("v2")
+            return original_hash(path)
+
+        with (
+            mock.patch.object(manifest, "sha256_file", side_effect=edit_earlier_file),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("a", ctx.exception.details["diff"]["examples"])  # type: ignore[index]
+        self.assertIn(".plain", str(ctx.exception))
+        self.assertIn("newer", str(ctx.exception))
+        self.assertNotIn("delete", str(ctx.exception))
+        self.assertEqual((self.plain / "a").read_text(), "v2")
+        self.assertEqual((self.docs / "a").read_text(), "v1")
+        self.assertFalse((self.docs / ".finvault/migration-complete").exists())
+
+    def test_migrate_reports_image_changes_after_the_rename(self) -> None:
+        def edit_image(image: str, mountpoint: str, passphrase: str) -> None:
+            FakePlatform.attach(self.platform, image, mountpoint, passphrase)
+            if Path(mountpoint) == self.docs:
+                (self.docs / "report.txt").write_text("live edit")
+
+        with (
+            mock.patch.object(self.platform, "attach", side_effect=edit_image),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("report.txt", ctx.exception.details["diff"]["examples"])  # type: ignore[index]
+        self.assertIn("image", str(ctx.exception))
+        self.assertIn("newer", str(ctx.exception))
+        self.assertEqual((self.plain / "report.txt").read_text(), "report a")
+        self.assertEqual((self.docs / "report.txt").read_text(), "live edit")
+        self.assertFalse((self.docs / ".finvault/migration-complete").exists())
+
+    def test_archive_rechecks_the_originals_after_copying(self) -> None:
+        self.migrate()
+
+        def copy_then_edit(out: str, srcfolders: Sequence[str], volname: str, passphrase: str) -> None:
+            FakePlatform.create_archive(self.platform, out, srcfolders, volname, passphrase)
+            (self.plain / "report.txt").write_text("last update")
+
+        with (
+            mock.patch.object(self.platform, "create_archive", side_effect=copy_then_edit),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.archive(self.cfg, self.deps)
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("report.txt", ctx.exception.details["diff"]["examples"])  # type: ignore[index]
+        self.assertIn(".plain", str(ctx.exception))
+        self.assertNotIn("delete", str(ctx.exception))
+        self.assertEqual((self.plain / "report.txt").read_text(), "last update")
+        self.assertEqual((self.docs / "report.txt").read_text(), "report a")
+        self.assertEqual(os.listdir(self.cfg.mnt_dir), [])
+
+    def test_archive_catches_an_edit_while_rechecking_a_later_folder(self) -> None:
+        self.migrate()
+        vault.init(self.cfg, self.deps, "notes")
+        vault.migrate(self.cfg, self.deps, "notes")
+        notes = Path(self.cfg.folder("notes").path + ".plain", "todo.md")
+        original_hash = manifest.sha256_file
+        hashes = 0
+
+        def edit_first_folder(path: str) -> str:
+            nonlocal hashes
+            if Path(path) == notes:
+                hashes += 1
+                if hashes == 2:
+                    (self.plain / "report.txt").write_text("last update")
+            return original_hash(path)
+
+        with (
+            mock.patch.object(manifest, "sha256_file", side_effect=edit_first_folder),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.archive(self.cfg, self.deps)
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("report.txt", ctx.exception.details["diff"]["examples"])  # type: ignore[index]
+        self.assertIn(str(self.plain), ctx.exception.message)
+
+    def test_archive_refuses_if_a_plain_folder_disappears(self) -> None:
+        self.migrate()
+
+        def move_original(device: str) -> None:
+            FakePlatform.detach(self.platform, device)
+            self.plain.rename(self.plain.with_suffix(".aside"))
+
+        with (
+            mock.patch.object(self.platform, "detach", side_effect=move_original),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.archive(self.cfg, self.deps)
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn(str(self.plain), ctx.exception.message)
+        self.assertIn("finvault archive", ctx.exception.hint)
+        self.assertNotIn("delete", str(ctx.exception))
+
+    def test_migrate_refuses_internal_hard_links_before_copying(self) -> None:
+        (self.docs / "sub/second").hardlink_to(self.docs / "report.txt")
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("hard-linked", ctx.exception.message)
+        self.assertIn("report.txt", ctx.exception.message)
+        self.assertIn("sub/second", ctx.exception.message)
+        self.assertNotIn("outside", str(ctx.exception))
+        self.assertIn("copies", ctx.exception.hint)
+        self.assertIn("symlinks", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertFalse(self.plain.exists())
+
+    def test_migrate_flags_a_hard_link_outside_the_source(self) -> None:
+        (self.docs / "second").hardlink_to(self.docs / "report.txt")
+        outside = Path(self.tmp, "elsewhere")
+        outside.hardlink_to(self.docs / "report.txt")
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("report.txt", ctx.exception.message)
+        self.assertIn("second", ctx.exception.message)
+        self.assertIn("outside", str(ctx.exception))
+        self.assertIn("readable", str(ctx.exception))
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertTrue(outside.samefile(self.docs / "report.txt"))
 
 
 class LockUnlockTest(VaultTestBase):

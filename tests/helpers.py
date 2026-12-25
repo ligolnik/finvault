@@ -12,6 +12,7 @@ from datetime import datetime
 from finvault import vault
 from finvault.config import Config, parse_config
 from finvault.errors import FinvaultError
+from finvault.manifest import VOLUME_ENTRIES
 from finvault.platform import Attached, Platform, Process, Terminal
 
 FIXED_NOW = datetime(2025, 3, 14, 9, 26, 53)
@@ -141,8 +142,15 @@ class FakePlatform:
         with open(out, "w") as fh:
             fh.write("fake dmg\n")
 
-    def rsync(self, src: str, dst: str) -> None:
+    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None:
         self.calls.append(("rsync", src, dst))
+        if delete:
+            for name in set(os.listdir(dst)) - VOLUME_ENTRIES:
+                path = os.path.join(dst, name)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
 
     def open_files(self, path: str, *, recursive: bool = False) -> list[Process]:

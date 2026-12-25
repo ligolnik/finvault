@@ -290,6 +290,51 @@ def _mismatch(what: str, hint: str, diff: mf.ManifestDiff) -> FinvaultError:
     return FinvaultError(what, hint, EXIT_MISMATCH, {"diff": diff.summary()})
 
 
+def _copy_into_image(deps: Deps, name: str, src: str, tmp: str) -> None:
+    hint = f"rename it aside and run finvault init {name} for a fresh one"
+    try:
+        if mf.has_migration(tmp):
+            raise FinvaultError("this image already holds a migrated copy", hint)
+        unfinished = set(os.listdir(tmp)) - mf.VOLUME_ENTRIES
+    except OSError as exc:
+        raise FinvaultError(f"cannot check the image for {name} ({exc.strerror})", hint) from exc
+    if unfinished:
+        deps.warn(f"{name}: unfinished earlier migration, refreshing the copy and removing stale files from the image")
+        deps.platform.rsync(src, tmp, delete=True)
+    else:
+        deps.platform.rsync(src, tmp)
+
+
+def _check_handoff(src: str, plain: str, expected: mf.Manifest, stats: mf.FileStats) -> None:
+    """Both copies must still match the first list and each other at handoff."""
+    hint = f"keep both copies, compare {plain} with the image at {src} and follow Rollback in the README"
+    try:
+        image_stats: mf.FileStats = {}
+        live = mf.build_manifest(src, volume_root=True, stats=image_stats)
+        original = mf.build_manifest(plain)
+        source_diff = mf.compare(expected, original)
+        # If the original changed, use the first list to distinguish an
+        # independent edit in the image from the change in .plain.
+        image_diff = mf.compare(original if source_diff.ok() else expected, live)
+        if image_diff.ok():
+            image_diff = mf.changes_since(src, image_stats)
+        if source_diff.ok():
+            source_diff = mf.changes_since(plain, stats)
+    except (OSError, FinvaultError) as exc:
+        raise FinvaultError(f"could not recheck both copies ({exc})", hint, EXIT_MISMATCH) from exc
+    if not source_diff.ok() and not image_diff.ok():
+        both = mf.ManifestDiff(
+            missing=sorted(set(source_diff.missing + image_diff.missing)),
+            changed=sorted(set(source_diff.changed + image_diff.changed)),
+            added=sorted(set(source_diff.added + image_diff.added)),
+        )
+        raise _mismatch("both copies changed, either could have newer files", hint, both)
+    if not source_diff.ok():
+        raise _mismatch(f"{plain} changed during migration and is newer than the image", hint, source_diff)
+    if not image_diff.ok():
+        raise _mismatch(f"the image at {src} changed and may have newer files than {plain}", hint, image_diff)
+
+
 def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
     folder = cfg.folder(name)
     src = folder.path
@@ -320,14 +365,16 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         raise FinvaultError(f"wrong passphrase for {image}", "type the passphrase this vault's images use")
 
     # 1. checksum list of the source
-    expected = mf.build_manifest(src)
+    stats: mf.FileStats = {}
+    expected = mf.build_manifest(src, stats=stats)
+    mf.refuse_hard_links(stats)
 
     # 2-3. copy into the image at a temporary path and check the copy
     ensure_state(cfg)
     tmp = tempfile.mkdtemp(prefix=f"{name}-", dir=cfg.mnt_dir)
     try:
         deps.platform.attach(image, tmp, pw)
-        deps.platform.rsync(src, tmp)
+        _copy_into_image(deps, name, src, tmp)
         diff = mf.compare(expected, mf.build_manifest(tmp, volume_root=True))
         if not diff.ok():
             raise _mismatch(
@@ -335,22 +382,32 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
                 "the original is untouched; check the differences and run migrate again",
                 diff,
             )
+        # Catch edits and renames while this is still a disposable temporary
+        # copy: a retry then refreshes it without touching a live image.
+        diff = mf.changes_since(src, stats)
+        if not diff.ok():
+            raise _mismatch(
+                f"{src} changed during the copy",
+                "stop programs writing there and run finvault migrate again",
+                diff,
+            )
         mf.save_manifest(tmp, expected)
+    except OSError as exc:
+        raise FinvaultError(
+            f"could not finish the temporary copy of {name} ({exc})",
+            "keep the original, check free space and permissions and run finvault migrate again",
+        ) from exc
     finally:
         _detach_image(cfg, deps, image)
         os.rmdir(tmp)
 
-    # 4. confirm nothing changed meanwhile, rename, unlock at the real path
+    # 4. Rename before the last source walk so programs opening the old
+    # path can no longer change the original behind that walk.
     _require_idle(deps, src, recursive=True)
-    diff = mf.compare(expected, mf.build_manifest(src))
-    if not diff.ok():
-        raise _mismatch(
-            f"{src} changed during the copy",
-            "make sure nothing writes there, then run migrate again",
-            diff,
-        )
     src_mode = stat.S_IMODE(os.stat(src).st_mode)
     os.rename(src, plain)
+    # The rename itself updates the folder's ctime.
+    stats["."] = os.lstat(plain)
     os.mkdir(src, DIR_MODE)
     try:
         deps.platform.attach(image, src, pw)
@@ -359,13 +416,14 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         os.rename(plain, src)
         raise
     os.chmod(src, src_mode)
-    diff = mf.compare(expected, mf.build_manifest(src, volume_root=True))
-    if not diff.ok():
-        raise _mismatch(
-            f"{name} unlocked at {src} does not match the original",
-            f"the original is safe at {plain}; lock, then rename it back (README: Rollback)",
-            diff,
-        )
+    _check_handoff(src, plain, expected, stats)
+    try:
+        mf.mark_migration_complete(src)
+    except OSError as exc:
+        raise FinvaultError(
+            f"could not mark the migration of {name} complete ({exc})",
+            f"keep {plain} and the image, check permissions and free space, then see Rollback in the README",
+        ) from exc
     return Outcome(
         {
             "name": name,
@@ -373,7 +431,7 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
             "plain_copy": plain,
             "files": expected.file_count(),
             "image": image,
-            "next": f"check your programs work, then run finvault archive; delete {plain} by hand later",
+            "next": "check your programs work, then run finvault archive",
         }
     )
 
@@ -395,7 +453,9 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
     if os.path.lexists(out):
         raise FinvaultError(f"{out} already exists", "wait a second and run archive again")
     pw = _vault_passphrase(cfg, deps)
-    expected = {os.path.basename(p): mf.build_manifest(p) for _f, p in plains}
+    hint = "keep the .plain folders, stop programs writing to them and run finvault archive again"
+    stats: dict[str, mf.FileStats] = {p: {} for _f, p in plains}
+    expected = {os.path.basename(p): mf.build_manifest(p, stats=stats[p]) for _f, p in plains}
     deps.platform.create_archive(out, [p for _f, p in plains], "finvault-archive", pw)
     os.chmod(out, 0o600)
     tmp = tempfile.mkdtemp(prefix="archive-", dir=cfg.mnt_dir)
@@ -410,14 +470,25 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
                 got = mf.build_manifest(os.path.join(tmp, base))
             diff = mf.compare(want, got)
             if not diff.ok():
-                raise _mismatch(
-                    f"archive copy of {base} does not match",
-                    f"delete {out} and run finvault archive again",
-                    diff,
-                )
+                raise _mismatch(f"archive copy of {base} does not match", hint, diff)
     finally:
         _detach_image(cfg, deps, out)
         os.rmdir(tmp)
+    for _f, path in plains:
+        try:
+            diff = mf.compare(expected[os.path.basename(path)], mf.build_manifest(path))
+        except (OSError, FinvaultError) as exc:
+            raise FinvaultError(f"could not recheck {path} ({exc})", hint, EXIT_MISMATCH) from exc
+        if not diff.ok():
+            raise _mismatch(f"{path} changed and is newer than the archive", hint, diff)
+    # Revisit early files even if they changed during a later folder's hash.
+    for path, before in stats.items():
+        try:
+            diff = mf.changes_since(path, before)
+        except OSError as exc:
+            raise FinvaultError(f"could not recheck {path} ({exc})", hint, EXIT_MISMATCH) from exc
+        if not diff.ok():
+            raise _mismatch(f"{path} changed and may be newer than the archive", hint, diff)
     return Outcome(
         {
             "archive": out,

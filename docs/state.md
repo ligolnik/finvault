@@ -106,5 +106,16 @@ files. `verify` leaves this folder out of both the checksum list and the folder 
 - `paste-cache/<hash>.txt`: paste files only vaulted lines referenced.
 - `file-history/<sessionId>/`: edit backups for the vault's sessions.
 
-A file that already exists with different content is kept, and the new one is
-written beside it as `<name>.1`, `<name>.2` and so on.
+If an edit backup already exists with different content, the new one goes
+beside it as `<name>.1`, `<name>.2` and so on. A paste gets its `<hash>.txt`
+name only after the source has been checked. A different paste at that name
+stops the sweep so both copies can be compared.
+
+## Interrupted moves in shared folders
+
+During a move, `sweep.py` renames the source within its paste cache or session
+backup folder to `.finvault-move-<random>.<original name>.recover`. Very long
+names omit the original name. The next sweep lists leftovers under `problems`
+and leaves them in place. Compare the recovery file with the archive and any
+new file at the original path. Restore missing data without overwriting a new
+file, then move the recovery file out of the shared folder and retry.

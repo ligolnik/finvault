@@ -46,10 +46,21 @@ class FinvaultError(Exception):
 class ConcurrentChangeError(FinvaultError):
     """A shared file changed while finvault was rewriting it."""
 
-    def __init__(self, path: str) -> None:
-        super().__init__(
-            f"{path} changed while finvault was rewriting it; nothing was changed",
-            "another Claude Code session wrote to it; run the command again",
-            EXIT_CONCURRENT_CHANGE,
-            {"path": path},
-        )
+    def __init__(
+        self, path: str, *, swept: dict[str, object] | None = None, unchanged: bool = False, command: str = "lock"
+    ) -> None:
+        self.path = path
+        details: dict[str, object] = {"path": path}
+        message = f"{path} changed while finvault was rewriting it"
+        hint = "another Claude Code session wrote to it; run the command again"
+        if swept is not None:
+            lines, pastes = swept["history_lines"], swept["paste_files"]
+            message = (
+                f"partly swept: moved {lines} {'line' if lines == 1 else 'lines'} and "
+                f"{pastes} {'paste' if pastes == 1 else 'pastes'} before {path} kept changing"
+            )
+            hint = f"run finvault {command} again to finish"
+            details["sweep"] = swept
+        elif unchanged:
+            message += "; nothing was changed"
+        super().__init__(message, hint, EXIT_CONCURRENT_CHANGE, details)

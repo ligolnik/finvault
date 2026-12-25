@@ -17,6 +17,7 @@ COUNT_NAMES = (
     ("history_lines", "history line"),
     ("paste_files", "paste file"),
     ("file_history_folders", "file-history folder"),
+    ("file_history_files", "backup file"),
 )
 
 
@@ -101,6 +102,9 @@ def _sweep_lines(counts: dict[str, object], moved: str, deleted: str, nothing: s
     scratch = _int(counts.get("scratch_folders"))
     if scratch:
         out.append(f"{deleted}: {_plural(scratch, 'scratch folder')} (not kept)")
+    retained = _int(counts.get("copies_retained"))
+    if retained:
+        out.append(f"Archive copies kept after further writes: {retained}")
     return out or [nothing]
 
 
@@ -174,6 +178,9 @@ def _error(payload: dict[str, object], view: _View) -> Lines:
     out = _busy(payload.get("busy"), view) + _terminals(payload.get("terminals"), view)
     if payload.get("path"):
         out.append(f"Path: {view.path(payload['path'])}")
+    sweep = as_dict(payload.get("sweep"))
+    if sweep is not None:
+        out += _sweep_lines(sweep, "Swept before stopping", "Deleted before stopping", "Sweep incomplete")
     killed = _strs(payload.get("killed"))
     if killed:
         out.append(f"Ended terminals: {', '.join(killed)}")

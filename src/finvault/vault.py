@@ -858,13 +858,16 @@ def _open_in_vault(deps: Deps, att: dict[str, Attached]) -> list[Process]:
     return sorted(seen.values(), key=lambda p: p.pid)
 
 
-def _add_counts(total: dict[str, object], more: dict[str, object]) -> dict[str, object]:
-    out = dict(total)
-    for key, value in more.items():
-        prev = out.get(key, 0)
-        if isinstance(value, int) and isinstance(prev, int):
-            out[key] = prev + value
-    return out
+def _require_backups_released(folder: str, deps: Deps) -> None:
+    """An open writer could keep writing to a backup after its last name is removed."""
+    holders = [p for p in deps.platform.open_files(folder, recursive=True) if p.pid != os.getpid()]
+    if holders:
+        raise FinvaultError(
+            f"{len(holders)} process(es) have backups open in {folder}",
+            "quit them (see busy) and run the command again",
+            EXIT_BUSY,
+            {"busy": _busy_report(holders)},
+        )
 
 
 def _history_holders(cfg: Config, deps: Deps) -> list[Process]:
@@ -900,7 +903,7 @@ def _require_history_released(cfg: Config, deps: Deps) -> None:
         )
 
 
-def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan]:
+def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, object], sw.SweepPlan]:
     """Sweep, then plan again until nothing is left, so a late write or an
     interrupted earlier sweep cannot leave traces behind.
 
@@ -912,7 +915,7 @@ def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan
     archive_dir = cfg.sweep_archive_dir()
     assert archive_dir is not None
     vault_root = cfg.folder(cfg.sweep.archive_folder).path
-    total: dict[str, object] | None = None
+    progress = sw.SweepProgress()
     projects: set[str] = set()
     warned: set[str] = set()
     for attempt in range(1, SWEEP_ATTEMPTS + 2):
@@ -930,17 +933,28 @@ def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan
                 )
             if plan.is_empty():
                 plan.paths.projects.update(projects)
-                return (plan.counts() if total is None else total), plan
+                return progress.report(), plan
             if attempt > SWEEP_ATTEMPTS:
                 break
+            for sid in plan.file_history:
+                _require_backups_released(os.path.join(cfg.sweep.file_history, sid), deps)
             if plan.vaulted:
                 _require_history_released(cfg, deps)
-            done = sw.apply_sweep(plan, cfg.sweep, archive_dir, vault_root, cfg.vault_paths())
-            projects.update(plan.paths.projects)
-            total = done if total is None else _add_counts(total, done)
-        except ConcurrentChangeError:
+            try:
+                sw.apply_sweep(plan, cfg.sweep, archive_dir, vault_root, cfg.vault_paths(), progress=progress)
+            finally:
+                # History may already have moved before a paste or backup forced a retry.
+                projects.update(plan.paths.projects)
+        except ConcurrentChangeError as exc:
+            if isinstance(exc, sw.ChangeAfterCopy):
+                progress.counts["copies_retained"] += 1
             if attempt >= SWEEP_ATTEMPTS:
-                raise
+                if progress.counts.total() or progress.backup_files:
+                    partial = progress.report()
+                    if progress.backup_files:
+                        partial["file_history_files"] = progress.backup_files
+                    raise ConcurrentChangeError(exc.path, swept=partial, command=command) from exc
+                raise ConcurrentChangeError(exc.path, unchanged=True) from exc
             deps.sleep(SWEEP_RETRY_SEC)
     raise FinvaultError(
         f"vault traces kept appearing after {SWEEP_ATTEMPTS} sweep passes; nothing was closed",
@@ -994,7 +1008,7 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     last_plan: sw.SweepPlan | None = None
     if cfg.sweep is not None and not skip_sweep:
         _require_archive_unlocked(cfg, att)
-        sweep_report, last_plan = _run_sweep(cfg, deps)
+        sweep_report, last_plan = _run_sweep(cfg, deps, command="lock")
 
     locked: list[str] = []
     failed: list[dict[str, str]] = []
@@ -1135,7 +1149,7 @@ def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:
                 deps.warn(warning)
             return Outcome({"dry_run": True, **plan.counts()})
         _require_archive_unlocked(cfg, attached_by_folder(cfg, deps))
-        report, _plan = _run_sweep(cfg, deps)
+        report, _plan = _run_sweep(cfg, deps, command="sweep")
         return Outcome({"dry_run": False, **report})
 
 

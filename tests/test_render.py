@@ -331,6 +331,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("Waiting to be deleted: 2 scratch folders (not kept)", status)
         self.assertNotIn("Waiting to be swept", status)
 
+    def test_partial_sweep_error_shows_completed_moves(self) -> None:
+        payload: dict[str, object] = {
+            "ok": False,
+            "command": "lock",
+            "error": "partly swept",
+            "sweep": {"history_lines": 1, "paste_files": 2, "file_history_files": 3},
+        }
+        self.assertEqual(text(payload), "Swept before stopping: 1 history line, 2 paste files, 3 backup files\n")
+        payload["sweep"] = {"copies_retained": 3}
+        self.assertEqual(text(payload), "Archive copies kept after further writes: 3\n")
+
     def test_errors_show_only_the_details_stderr_lacks(self) -> None:
         busy = text(
             {

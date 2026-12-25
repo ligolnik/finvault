@@ -15,13 +15,16 @@ from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from typing import BinaryIO
 from unittest import mock
 
 from finvault import cli, manifest, vault
+from finvault import sweep as sw
 from finvault.config import Config, Folder
-from finvault.errors import EXIT_BUSY, EXIT_MISMATCH, FinvaultError
+from finvault.errors import EXIT_BUSY, EXIT_CONCURRENT_CHANGE, EXIT_MISMATCH, ConcurrentChangeError, FinvaultError
 from finvault.platform import Attached, MacPlatform, Process, Terminal
 from tests.helpers import PASSPHRASE, FakePlatform, TempDirTest, fake_deps, make_config
+from tests.test_sweep import line
 
 _real_open = os.open
 
@@ -825,6 +828,194 @@ class LockUnlockTest(VaultTestBase):
         self.assertIn("nothing was closed", ctx.exception.message)
         self.assertEqual(len(platform.mounts), 2)
         self.assertEqual(Path(backup).read_text(), "SECRET")
+
+    def _setup_session_backup(self) -> tuple[Config, FakePlatform, vault.Deps, str]:
+        cfg, platform, deps = self.setup_vault()
+        project = self.path("claude", "projects", "docs")
+        self.write("claude/projects/docs/session.jsonl", "{}\n")
+        cfg = replace(cfg, folders=(*cfg.folders, Folder("sessions", project)))
+        vault.init(cfg, deps, "sessions")
+        vault.migrate(cfg, deps, "sessions")
+        backup = self.write("claude/file-history/session/sub/backup", "head")
+        return cfg, platform, deps, backup
+
+    def test_lock_refuses_an_open_session_backup_before_sweeping(self) -> None:
+        cfg, platform, deps, backup = self._setup_session_backup()
+        session = self.path("claude", "file-history", "session")
+        pending = line(cfg.folder("docs").path, 1)
+        history = self.write("claude/history.jsonl", pending)
+        platform.busy[session] = [Process(4242, "editor", [backup])]
+        with (
+            open(backup, "a") as writer,
+            mock.patch.object(platform, "open_files", wraps=platform.open_files) as check,
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            try:
+                vault.lock(cfg, deps)
+            finally:
+                writer.write(" tail")
+        self.assertEqual(ctx.exception.exit_code, EXIT_BUSY)
+        self.assertEqual(ctx.exception.details["busy"], [{"pid": 4242, "command": "editor", "files": [backup]}])
+        check.assert_any_call(session, recursive=True)
+        self.assertEqual(Path(history).read_bytes(), pending)
+        self.assertEqual(Path(backup).read_text(), "head tail")
+        self.assertTrue(platform.mounts)
+
+    def test_lock_replans_when_an_editor_recreates_the_backup_at_unlink(self) -> None:
+        cfg, _platform, deps, backup = self._setup_session_backup()
+        real_unlink = os.unlink
+        replacement = self.write("replacement", "new version")
+
+        def save_then_unlink(path: str) -> None:
+            if os.path.dirname(path) == os.path.dirname(backup) and os.path.exists(replacement):
+                os.replace(replacement, backup)
+            real_unlink(path)
+
+        with mock.patch.object(sw.os, "unlink", side_effect=save_then_unlink):
+            result = vault.lock(cfg, deps)
+        self.assertEqual(result.exit_code, 0)
+        vault.unlock(cfg, deps)
+        folder = Path(cfg.folder("docs").path, ".finvault-sweep", "file-history", "session", "sub")
+        self.assertEqual({p.read_text() for p in folder.iterdir()}, {"head", "new version"})
+        self.assertEqual(result.data["sweep"]["file_history_folders"], 1)  # type: ignore[index]
+
+    def test_sweep_reports_files_moved_from_an_unfinished_backup_folder(self) -> None:
+        cfg, _platform, deps, backup = self._setup_session_backup()
+        stable = self.write("claude/file-history/session/stable", "stable")
+        real_copy = sw.shutil.copyfileobj
+
+        def keep_writing(fsrc: BinaryIO, fdst: BinaryIO, length: int = 0) -> None:
+            real_copy(fsrc, fdst, length)
+            if os.path.samestat(os.fstat(fsrc.fileno()), os.stat(backup)):
+                with open(backup, "a") as writer:
+                    writer.write(" more")
+
+        with (
+            mock.patch.object(sw.shutil, "copyfileobj", side_effect=keep_writing),
+            self.assertRaises(ConcurrentChangeError) as ctx,
+        ):
+            vault.sweep(cfg, deps, dry_run=False)
+        self.assertFalse(os.path.exists(stable))
+        self.assertNotIn("nothing was changed", str(ctx.exception))
+        self.assertIn("run finvault sweep again", ctx.exception.hint)
+        counts = ctx.exception.details["sweep"]
+        assert isinstance(counts, dict)
+        self.assertEqual(counts["file_history_files"], 1)
+        self.assertEqual(counts["file_history_folders"], 0)
+
+    def test_lock_never_claims_no_change_after_syncing_backup_copies(self) -> None:
+        cfg, _platform, deps, backup = self._setup_session_backup()
+        real_sync = sw.fsync_dir
+        folder = Path(cfg.folder("docs").path, ".finvault-sweep", "file-history", "session", "sub")
+
+        # A writer that opened after the holder check can still write through its descriptor.
+        with open(backup, "ab", buffering=0) as writer:
+
+            def sync_then_write(path: str) -> None:
+                real_sync(path)
+                if path == str(folder):
+                    writer.write(b" more")
+
+            with (
+                mock.patch.object(sw, "fsync_dir", side_effect=sync_then_write),
+                self.assertRaises(ConcurrentChangeError) as ctx,
+            ):
+                vault.lock(cfg, deps)
+        self.assertTrue(any(folder.iterdir()))
+        self.assertEqual(Path(backup).read_text(), "head" + " more" * vault.SWEEP_ATTEMPTS)
+        self.assertNotIn("nothing was changed", str(ctx.exception))
+        self.assertEqual(ctx.exception.details["sweep"]["copies_retained"], vault.SWEEP_ATTEMPTS)  # type: ignore[index]
+        self.assertIn("run finvault lock again to finish", ctx.exception.hint)
+
+    def _changing_paste(self, cfg: Config) -> Path:
+        hashes = {"1": {"contentHash": "a"}, "2": {"contentHash": "h"}}
+        self.write("claude/history.jsonl", line(cfg.folder("docs").path, 1, pastes=hashes))
+        self.write("claude/paste-cache/a.txt", "stable")
+        return Path(self.write("claude/paste-cache/h.txt", "partial"))
+
+    def test_lock_restores_only_the_verified_paste_after_a_retry(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        paste = self._changing_paste(cfg)
+        real_copy = sw.shutil.copyfileobj
+
+        def finish_paste(fsrc: BinaryIO, fdst: BinaryIO, length: int = 0) -> None:
+            real_copy(fsrc, fdst, length)
+            if os.path.samestat(os.fstat(fsrc.fileno()), paste.stat()) and paste.read_text() == "partial":
+                paste.write_text("partial finished")
+
+        with mock.patch.object(sw.shutil, "copyfileobj", side_effect=finish_paste):
+            result = vault.lock(cfg, deps)
+        self.assertEqual(result.exit_code, 0)
+        with self.subTest(check="totals across passes"):
+            counts = result.data["sweep"]
+            assert isinstance(counts, dict)
+            self.assertEqual(counts["history_lines"], 1)
+            self.assertEqual(counts["history_lines_archived"], 1)
+            self.assertEqual(counts["paste_files"], 2)
+        vault.unlock(cfg, deps)
+        cache = Path(cfg.folder("docs").path, ".finvault-sweep", "paste-cache")
+        with self.subTest(check="only canonical names"):
+            self.assertEqual(sorted(os.listdir(cache)), ["a.txt", "h.txt"])
+        self.assertEqual(vault.restore_history(cfg, deps).data["paste_files_restored"], 2)
+        self.assertEqual(paste.read_text(), "partial finished")
+
+    def test_lock_counts_an_archive_append_before_a_history_retry_once(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        history = self.write("claude/history.jsonl", line(cfg.folder("docs").path, 1))
+        real_append = sw.append_fsync
+
+        def append_then_race(path: str, data: bytes, mode: int = 0o600) -> None:
+            real_append(path, data, mode)
+            with open(history, "ab") as writer:
+                writer.write(line("/elsewhere", 2))
+
+        with mock.patch.object(sw, "append_fsync", side_effect=append_then_race):
+            counts = vault.lock(cfg, deps).data["sweep"]
+        assert isinstance(counts, dict)
+        self.assertEqual(counts["history_lines"], 1)
+        self.assertEqual(counts["history_lines_archived"], 1)
+        self.assertEqual(Path(history).read_bytes(), line("/elsewhere", 2))
+
+    def test_lock_can_assure_no_change_when_the_plan_keeps_failing(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        history = self.write("claude/history.jsonl", line(cfg.folder("docs").path, 1))
+        with (
+            mock.patch.object(sw, "plan_sweep", side_effect=ConcurrentChangeError(history)),
+            self.assertRaises(ConcurrentChangeError) as ctx,
+        ):
+            vault.lock(cfg, deps)
+        self.assertIn("nothing was changed", ctx.exception.message)
+        self.assertNotIn("sweep", ctx.exception.details)
+        self.assertTrue(platform.mounts)
+
+    def test_lock_reports_partial_progress_when_paste_keeps_changing(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        paste = self._changing_paste(cfg)
+        real_copy = sw.shutil.copyfileobj
+
+        def keep_writing(fsrc: BinaryIO, fdst: BinaryIO, length: int = 0) -> None:
+            real_copy(fsrc, fdst, length)
+            if os.path.samestat(os.fstat(fsrc.fileno()), paste.stat()):
+                with paste.open("a") as writer:
+                    writer.write(" more")
+
+        with (
+            mock.patch.object(sw.shutil, "copyfileobj", side_effect=keep_writing),
+            self.assertRaises(ConcurrentChangeError) as ctx,
+        ):
+            vault.lock(cfg, deps)
+        error = ctx.exception
+        self.assertEqual(error.exit_code, EXIT_CONCURRENT_CHANGE)
+        self.assertIn(f"partly swept: moved 1 line and 1 paste before {paste} kept changing", error.message)
+        self.assertIn("run finvault lock again to finish", error.hint)
+        self.assertNotIn("nothing was changed", str(error))
+        self.assertEqual(error.details["path"], str(paste))
+        self.assertEqual(error.details["sweep"]["paste_files"], 1)  # type: ignore[index]
+        self.assertTrue(platform.mounts)
+        self.assertEqual(paste.read_text(), "partial" + " more" * vault.SWEEP_ATTEMPTS)
+        cache = Path(cfg.folder("docs").path, ".finvault-sweep", "paste-cache")
+        self.assertEqual(os.listdir(cache), ["a.txt"])
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
 
     def test_lock_reports_history_written_while_it_closed_the_images(self) -> None:
         cfg, platform, deps = self.setup_vault()

@@ -116,7 +116,7 @@ Waiting to be swept: 3 history lines, 1 paste file
 | `finvault restore-history` | Merge the swept history lines back into `history.jsonl` in timestamp order, and copy back missing paste files. A paste already there with different content is left alone and listed under `paste_files_differing`. |
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` vault busy, `4` checksum mismatch,
-`5` a shared file changed during the run (nothing was changed; run it again).
+`5` a shared file changed during the run. Exit `5` can follow a partial sweep. It is always safe to run the command again.
 
 `verify` compares against the list saved at migration, so files you edited since then
 show as changed. That's expected after normal use. Each file checksum covers the file
@@ -183,7 +183,7 @@ Claude Code writes some files shared by every session, so they can't live in an 
 At each lock, finvault moves the vault's part of them into `<archive folder>/<archive_subdir>/`
 inside the vault:
 
-- `history.jsonl`: lines whose `project` is a vault folder or sits under one. The remaining lines are written back atomically (temp file, fsync, rename). If the file's size or modification time changes during the run, the sweep stops with no changes, and `lock` retries. A line another session appends in the instant of the rename is read back from the old file and sorted into the archive or the new history.
+- `history.jsonl`: lines whose `project` is a vault folder or sits under one. The remaining lines are written back atomically (temp file, fsync, rename). If the file changes before the rename, `lock` retries and skips lines already archived. A line another session appends in the instant of the rename is read back from the old file and sorted into the archive or the new history. finvault defers Ctrl-C and SIGTERM until it has saved those lines.
 - `paste-cache/<hash>.txt`: files referenced only by the moved lines, or by lines already in the archive (so a paste left behind by an interrupted sweep is found again).
 - `file-history/<sessionId>/`: backups for sessions with a `<sessionId>.jsonl` in a vaulted `~/.claude/projects` folder.
 - Only real folders directly under `scratch_root` that match `scratch_globs` are deleted. Matching files and symlinks are left alone with a warning. A symlink at `scratch_root` blocks the sweep.
@@ -195,6 +195,10 @@ existing parent. During `lock`, it remembers the project paths it matched so it 
 for late writes after the images close.
 
 `lock` plans the sweep again after each pass and closes the images only once nothing is left to move.
+The totals include work completed before a retry. If a file keeps changing, `lock` leaves the images
+open and reports partial progress under `sweep`, including individual backups moved from unfinished
+sessions (`file_history_files`). If a source changes again after its archive copy is saved,
+`copies_retained` counts the copies kept while finvault retries the move.
 It also refuses to close anything while the sweep can't check everything it must move: a projects,
 `file-history`, `paste-cache` or scratch folder it can't read, a `file-history` session that is a symlink,
 a `history.jsonl`, paste or backup with a second hard link, or a temp file a killed history rewrite or
@@ -203,8 +207,15 @@ use `lock --skip-sweep` to close without sweeping.
 An unreadable archive history can hide pastes left by an interrupted sweep. It blocks the sweep,
 as does a symlink in place of a paste to be moved. If a damaged history line mentions a vault path,
 `lock` reports its line number under `problems`. Repair the line and lock again.
-Each file is copied into a new private file in the archive and linked in, so nothing is written through
-a symlink placed there, and the source is deleted only if it did not change during the copy.
+Before each pass, `lsof` checks the session backup folders to be moved. An open backup stops the
+sweep with exit `3` and the process listed under `busy`. Quit the process and try again.
+finvault copies each file privately, renames the source beside itself and checks that it still
+matches the file it copied. Only then does it link the copy into the archive without following
+a symlink at the destination, sync the folder and remove the renamed source.
+If a move leaves a `.finvault-move-*.recover` file, the next sweep lists it under `problems`.
+Compare it with the original path and the archive, recover any missing data, then retry.
+If a different paste already occupies the same archive name, the sweep keeps both files in place
+and asks you to resolve the conflict.
 A half-written last line in the archive (from a full disk, say) is cut before the next append.
 If the archive fills up while saving lines written during the history rename, those lines go back into
 `history.jsonl`, so the next sweep finds them.
@@ -236,8 +247,9 @@ Fix the folder permissions and run it again. It skips lines already restored.
 
 - **Protected:** while locked, the images hold no plain text, and every mountpoint is an empty mode-000 folder. Other programs and agents running as you can't read the vault.
 - **Not protected:** while unlocked, anything running as you can read the vault.
-- **Known limit of the sweep:** a process that opens `history.jsonl` after the `lsof` check and keeps it open across the rename (a window of milliseconds) loses what it appends afterwards. Lines written during the rename
-  are lost if the vault image and the main disk are both full at that moment.
+- **Known limits of the sweep:** a process that opens `history.jsonl` after the `lsof` check and keeps it open across the rename (a window of milliseconds) loses what it appends afterwards. A process that opens a backup after its check can likewise lose writes it makes after removal.
+  Lines appended during the history rename can be lost if both disks are full, or if a crash,
+  power loss or SIGKILL stops finvault between the rename and saving those lines.
 - The sweep copies only the contents, mode and timestamps of backups and pastes. Resource forks and extended attributes are lost.
 - A paste that becomes shared during the history rewrite moves into the vault. When two vaults share a paste, only the vault that holds the file can restore it on its own.
 - By default, finvault sizes an image from the folder's current disk usage. Sparse files and folders that grow past the cap may [need a larger image](#when-a-folder-outgrows-its-image).

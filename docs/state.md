@@ -59,9 +59,10 @@ Both are empty, mode-600 files in a real directory inside the encrypted image,
 next to the checksum list.
 
 - `copy-in-progress`: `migrate` creates it in an empty image before copying
-  anything in, and removes it as the first step after mounting the image at its
-  real path. While it exists, the image has only ever been mounted at a temporary
-  path, so its contents are a disposable copy of the intact original.
+  anything in, and removes it at the temporary mount after its last checks, before
+  the image is ever mounted at its real path. While it exists, the image has only
+  been mounted at a temporary path, so its contents are a disposable copy of the
+  intact original. An image is never live with the mark.
 - `migration-complete`: `migrate` creates it last, after renaming the original to
   `.plain`, mounting the image at its real path and checking both copies.
 
@@ -74,7 +75,7 @@ Before copying, `migrate` looks at the temporary mount:
   `migration-complete`): refused. Such an image may hold edits: a finished
   migration, an older finvault's, or one that was mounted at its real path.
 
-The checksum list is written only after `copy-in-progress` is removed. To start
+The checksum list is written once the image is mounted at its real path. A failure after the mark is removed but before the image goes live leaves an image `migrate` refuses: rename it aside and init a fresh one. To start
 over, rename the locked image aside and run `finvault init <name>` for a fresh image.
 
 ## Sweep archive: `<archive folder>/<archive_subdir>/`

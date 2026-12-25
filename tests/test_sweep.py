@@ -326,6 +326,18 @@ class SweepFilesTest(TempDirTest):
                     signal.signal(sig, previous)
                 self.assertEqual(Path(s.history).read_bytes(), lines[0] + lines[3] + lines[4] + late)
 
+    def test_readme_explains_manual_restore_of_swept_backups(self) -> None:
+        settings, roots, _lines = self.build()
+        archive = os.path.join(roots[0], settings.archive_subdir)
+        sw.apply_sweep(sw.plan_sweep(settings, roots), settings, archive, roots[0], roots)
+        sw.restore_history(settings, archive, roots[0])
+        self.assertFalse(Path(settings.file_history, "sess-a").exists())
+        self.assertEqual(Path(archive, "file-history/sess-a/abc@v1").read_text(), "backup")
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        self.assertIn("<archive>/file-history/<session>/", readme)
+        self.assertIn("~/.claude/file-history/<session>/", readme)
+        self.assertNotIn("`restore-history` puts them back", readme)
+
     def test_restore_history_puts_lines_back_in_order(self) -> None:
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")

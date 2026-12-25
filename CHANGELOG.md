@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.24 — 2026-12-25
+
+### Fixed
+
+Findings 5, 9, 10, 16 and 17 from the Claude review of 0.1.15. Each has a regression test that fails on the old code.
+
+- During `migrate` and `unlock` the empty mountpoint was writable until the image mounted, and a file written there was hidden under the mount. The mountpoint now stays at mode 000 until the image is attached. Files left outside the vault are reported under `files_outside` even when the folder is at mode 000, with the steps to move them in.
+- Special files (sockets, devices, FIFOs) and Finder- or system-locked entries are refused before `migrate` or `archive` instead of failing midway. Recovery advice is corrected for a full or protected image, a damaged checksum list, a partial unlock and an unmigrated sweep folder.
+- `migrate` lost creation dates and the nanoseconds of modification times. Both are now kept, and checksum lists (schema 2) record and verify them; schema 1 lists stay readable. The README notes that the sweep archive keeps no creation dates.
+- The rollback message and README now explain how to keep the image, take a rolled-back folder out of the config and pick a new sweep archive folder.
+- The README said `restore-history` puts edit backups back; it restores history lines and pastes. It now explains how to copy a session's backups back by hand.
+- A closed retry forgot which project folders matched the vault when a folder alias had vanished and the folder was at mode 000. Known matches are now kept until they can be checked again.
+
 ## 0.1.23 — 2026-12-25
 
 ### Fixed

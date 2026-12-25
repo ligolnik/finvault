@@ -179,9 +179,17 @@ class SweepPathTest(VaultTestBase):
                 os.unlink(alias)
                 self.write("claude/history.jsonl", line(docs.path + "/sub", 1))
 
-        platform.detach = write_during_close  # type: ignore[method-assign]  # the parent link disappears
-        out = vault.lock(cfg, deps)
+        with mock.patch.object(platform, "detach", side_effect=write_during_close):
+            out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
         self.assertEqual(out.data.get("written_while_locking"), {"history_lines": 1})
+        retry = vault.lock(cfg, deps)
+        self.assertEqual(retry.exit_code, 1)
+        self.assertEqual(retry.data.get("traces_outside"), {"history_lines": 1})
+        os.symlink(os.path.dirname(docs.path), alias)
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(Path(cfg.state_dir, "pending-sweep.json").exists())
 
     def test_after_close_recognizes_a_locked_claude_dir_through_its_symlink(self) -> None:
         cfg = self.vault_config()

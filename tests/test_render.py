@@ -164,6 +164,30 @@ class RenderTest(unittest.TestCase):
         out = text({"command": "lock", "ok": False, "traces_outside": {"unverified": [f"{HOME}/Docs"]}})
         self.assertEqual(out.splitlines(), ["Sweep verification incomplete:", "  needs an unlocked sweep: ~/Docs"])
 
+    def test_lock_explains_files_outside_the_image(self) -> None:
+        out = text({"command": "lock", "files_outside": {f"{HOME}/Docs": 2}, "not_mode_000": ["docs"]})
+        self.assertIn("Still attached or not set to mode 000: docs (check finvault status and the folder paths)", out)
+        self.assertIn("2 files outside the vault at ~/Docs", out)
+        self.assertIn("Move these files aside, unlock, then move them into the folder", out)
+        self.assertNotIn("run finvault lock again", out)
+
+    def test_lock_keeps_recovery_steps_with_their_own_folder(self) -> None:
+        step = "run finvault migrate docs, then finvault lock"
+        out = text(
+            {
+                "command": "lock",
+                "failed": [{"name": "notes", "reason": "image is still open. Run finvault lock again"}],
+                "not_in_vault": [{"name": "docs", "path": f"{HOME}/Docs", "next": step}],
+                "files_outside": {f"{HOME}/Docs": 1},
+                "not_mode_000": ["docs", "notes"],
+            }
+        )
+        self.assertIn("notes: image is still open", out)
+        self.assertIn("Still attached or not set to mode 000: docs, notes", out)
+        self.assertIn("1 file outside the vault at ~/Docs", out)
+        self.assertIn(step, out)
+        self.assertNotIn("Move these files aside", out)
+
     def test_lock_when_already_locked(self) -> None:
         out = text({"ok": True, "command": "lock", "locked": [], "already_locked": ["docs"], "sweep": None})
         self.assertEqual(out, "Already locked: docs\n")

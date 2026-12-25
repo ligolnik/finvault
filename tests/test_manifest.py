@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from finvault import manifest as mf
 from finvault.errors import FinvaultError
@@ -12,6 +14,42 @@ from tests.helpers import TempDirTest
 
 
 class ManifestTest(TempDirTest):
+    def test_v2_requires_dates_and_v1_still_checks_content(self) -> None:
+        root = self.build_tree()
+        current = mf.build_manifest(root)
+        data = current.to_json()
+        self.assertEqual(data["schema_version"], 2)
+        dates = data.pop("times")
+        self.assertEqual(set(dates), {"a.txt", "history", "history/old.txt"})  # type: ignore[arg-type]
+        with self.assertRaises(FinvaultError):
+            mf.Manifest.from_json(data, mf.manifest_path(root))
+        data["schema_version"] = 1
+        legacy = mf.Manifest.from_json(data, mf.manifest_path(root))
+        self.assertTrue(mf.compare(legacy, current).ok())
+        Path(root, "a.txt").write_text("changed")
+        self.assertEqual(mf.compare(legacy, mf.build_manifest(root)).changed, ["a.txt"])
+
+    def test_damaged_list_points_to_plain_copy_and_rollback(self) -> None:
+        root = self.build_tree()
+        Path(root + ".plain").mkdir()
+        mf.save_manifest(root, mf.build_manifest(root))
+        path = Path(mf.manifest_path(root))
+        for bad in ("{", json.dumps({"schema_version": 1}), json.dumps({"schema_version": 2, "files": {}})):
+            path.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaises(FinvaultError) as ctx:
+                mf.load_manifest(root)
+            self.assertIn(root + ".plain", ctx.exception.hint)
+            self.assertIn("README: Rollback", ctx.exception.hint)
+            self.assertNotIn("migrate again", ctx.exception.hint)
+
+    def test_unreadable_creation_date_has_a_recovery_hint(self) -> None:
+        root = self.build_tree()
+        with mock.patch.object(mf, "macattrs", create=True) as attrs, self.assertRaises(FinvaultError) as ctx:
+            attrs.birthtime_ns.side_effect = OSError("unavailable")
+            mf.build_manifest(root)
+        self.assertIn("creation date", ctx.exception.message)
+        self.assertIn("permissions", ctx.exception.hint)
+
     def build_tree(self) -> str:
         self.write("root/a.txt", "a")
         self.write("root/history/old.txt", "old")

@@ -24,7 +24,8 @@ files, finances for example, that should be readable only while you are delibera
 - **Agents keep copies of what they read.** Claude Code writes your prompts, pasted text and file
   backups into files every session shares, under `~/.claude`. Locking only the folder would leave
   those copies readable from any other project. So `lock` first moves the vault's part of them into
-  the vault (the sweep), and `restore-history` puts them back if you ever need them.
+  the vault (the sweep). `restore-history` restores history lines and pastes. File backups stay
+  in the vault. You can [copy them back by hand](#recovering-a-sessions-edit-backups).
 - **Only you can unlock it.** Unlock needs the passphrase typed by hand. There is no Keychain entry,
   timer or background job an agent could use to open the vault on its own.
 - **Locking is safe to ask for.** `lock` refuses while anything still has files open in the vault, or
@@ -106,9 +107,9 @@ Waiting to be swept: 3 history lines, 1 paste file
 | Command | What it does |
 |---|---|
 | `finvault init <name>` | Create the encrypted image for a folder in `<state_dir>/images/` (mode 700). Asks for the passphrase. On the first image it asks twice (12 characters minimum). Later images must use the same one: it is checked against an existing image, locked or unlocked. |
-| `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
+| `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, restore creation and modification times, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
 | `finvault archive` | Build a read-only, encrypted, compressed image in `<state_dir>/archive/` from the folders found at each configured `<path>.plain`, check the image, recheck the originals and list them in `next`. |
-| `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Set each mountpoint from 000 to 700 and check that it is empty immediately before attaching its image. |
+| `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Check each mountpoint for files and keep it at mode 000 until its image is mounted. |
 | `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image including temporary migration and archive mounts, and set each closed folder to mode 000. See [When lock needs another step](#when-lock-needs-another-step). |
 | `finvault status` | Which images are unlocked, any temporary images still mounted, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
 | `finvault verify` | Check each unlocked image against the checksum list saved inside it at migration. |
@@ -119,8 +120,10 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` vault busy, `4` check
 `5` a shared file changed during the run. Exit `5` can follow a partial sweep. It is always safe to run the command again.
 
 `verify` compares against the list saved at migration, so files you edited since then
-show as changed. That's expected after normal use. Each file checksum covers the file
-contents only. `verify` does not check resource forks or extended attributes.
+show as changed. That's expected after normal use. Along with contents, file modes, paths
+and symlink targets, new checksum lists check creation dates and nanosecond modification
+times of regular files and subfolders. Older lists still work without date checks.
+`verify` does not check resource forks or extended attributes.
 
 ### When lock needs another step
 
@@ -130,9 +133,13 @@ closing others. It exits `1` if any check fails, except when busy images are the
 - If images stay busy after retries, they remain open. Wait a minute and run `finvault lock` again.
   Busy images alone give exit `3`. If another check also fails, lock exits `1`.
 - `not_in_vault` lists configured paths without an image or with files still outside a closed image.
-  Follow each entry's `next` step to finish migration. Missing source paths are skipped.
+  Follow each entry's `next` step. Missing source paths are skipped.
+- `files_outside` gives the number of entries at each nonempty closed mountpoint, even at
+  mode 000. For an original folder, finish migration. For a migrated folder, [move the files
+  aside before unlocking](#daily-routine).
 - `not_mode_000` lists configured images still attached and closed folders that could not be
-  set to mode 000. Check their paths and run `finvault lock` again.
+  set to mode 000. Check `finvault status` and the folder paths. Resolve any `files_outside`
+  first, then run `finvault lock` again.
 - `mnt_leftovers` lists unexpected entries under `<state_dir>/mnt/`, even empty directories left
   after a temporary image closes. Inspect them and move them somewhere safe before retrying.
   Lock never deletes these entries.
@@ -168,6 +175,11 @@ makes `finvault archive` skip it.
 copies or symlinks before migrating. A hard link outside the folder would keep the
 original data readable even after you removed `.plain`.
 
+Before `migrate` or `archive`, stop programs using sockets or named pipes and remove
+those entries once you know the programs can recreate them. Move device files aside.
+Unlock any Finder-locked files or folders first. The read-only archive preserves file
+contents but can lose creation dates. Keep the original if those dates matter for recovery.
+
 If a copy stopped at the temporary mountpoint, run `finvault migrate <name>` again.
 It warns before refreshing the unfinished copy with `rsync --delete`, which removes
 stale files from the image. An image that was ever open at its real path is protected. To migrate again after
@@ -193,12 +205,13 @@ finvault status      # anything still busy?
 finvault lock        # refuses while busy; --force ends hc terminals in the vault
 ```
 
-If another program writes files into a mountpoint while `unlock` is opening it and the image
-fails to attach, finvault restores mode 000 and warns you with the folder path and file count.
-Those files are still outside the vault. Quit the program, confirm with `finvault status` that
-the image is closed, and rename the folder to an unused name beside it. Run `finvault unlock`
-again to recreate the mountpoint. Once the image is open, set the **renamed** folder to mode
-700 and move its files into the unlocked folder.
+Both `migrate` and `unlock` keep the empty mountpoint at mode 000 during attachment.
+If `lock` reports files at a closed mountpoint, those files are outside the vault and
+block `unlock`. For an unmigrated folder, follow [Moving a folder into the vault](#moving-a-folder-into-the-vault).
+For a migrated folder, quit the program writing there and confirm with `finvault status` that
+the image is closed. Set the closed folder to mode 700 if needed and rename it to an unused
+name beside it. Run `finvault unlock` to recreate the mountpoint. Compare the files in the
+renamed folder with the unlocked copies and move them in without overwriting newer edits.
 
 ## The sweep
 
@@ -256,14 +269,34 @@ If `restore-history` can't list the archived pastes, it exits `1` and reports ho
 Fix the folder permissions and run it again. It skips lines already restored.
 `migrate` refuses a folder that already holds an entry named `archive_subdir`, which is reserved for the sweep.
 
+### Recovering a session's edit backups
+
+`finvault restore-history` restores history lines and pastes only. Rewind checkpoints
+stay in `<archive>/file-history/<session>/`, where `<archive>` is the unlocked sweep archive
+folder including `archive_subdir`. To restore one session, quit Claude Code, unlock the vault
+and copy that session's folder to `~/.claude/file-history/<session>/` (or the corresponding
+folder under your configured `claude_dir`). Create the parent folder if needed. If the session
+already has backups there, compare them and copy only missing files. These copies are
+readable outside the vault until the next sweep.
+
 ## Rollback
 
-- **First, save any changes since migration.** Run `finvault unlock` if needed, copy any new or edited files out to a safe place and run `finvault lock`. The originals and the archive may predate those changes.
-- **Before you delete `.plain`:** remove the empty mountpoint folder (`rmdir <path>`), rename `<path>.plain` back to `<path>` and reconcile the changes you saved.
-- **After deleting `.plain`:** attach the archive (`hdiutil attach -readonly -stdinpass <state_dir>/archive/plain-….dmg`), copy the folder back, and check it.
-  - With one `.plain` folder, the archive holds its contents at the root.
-  - With several, each folder sits at the top level under its `.plain` name.
-- **Swept history:** `finvault restore-history`.
+1. **Save any changes since migration.** Run `finvault unlock` if needed and copy new or edited
+   files to a safe place. The originals and the archive may predate those changes.
+2. **If this is the sweep archive folder**, save its swept data while the image is open.
+   To restore history lines and pastes, use `finvault restore-history`. [Copy any needed backups by hand](#recovering-a-sessions-edit-backups).
+3. **Close the image.** Run `finvault lock`. If you want to leave restored history outside
+   the vault, use `finvault lock --skip-sweep` instead. Confirm the image is closed with
+   `finvault status`, then remove the empty mountpoint with `rmdir <path>`.
+4. **Restore the original and reconcile your edits.**
+   - If you kept `.plain`, rename `<path>.plain` back to `<path>`.
+   - Otherwise attach the archive (`hdiutil attach -readonly -stdinpass <state_dir>/archive/plain-….dmg`),
+     copy the folder back and check it. With one `.plain` folder, its contents are at the archive root.
+     With several, each folder sits at the top level under its `.plain` name.
+5. **Retire the folder.** While its image is closed, rename `<state_dir>/images/<name>.sparsebundle`
+   aside. Keep it in case it holds newer edits. Remove that folder's `[[folders]]` entry from the config.
+   If it was the sweep archive folder, set `[sweep]`'s `archive_folder` to another migrated vault folder.
+   If this was the last folder, retire the config too.
 
 **If the passphrase is lost, the data is gone.** Keep it in a password manager.
 

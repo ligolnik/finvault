@@ -94,8 +94,12 @@ data. It is never stored outside the image.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "files": {"sub/report.txt": {"sha256": "<hex>", "size": 123, "mode": 384}},
+  "times": {
+    "sub": {"birthtime_ns": 946684800000000000, "mtime_ns": 1672531200123456789},
+    "sub/report.txt": {"birthtime_ns": 946684800000000000, "mtime_ns": 1672531200123456789}
+  },
   "symlinks": {"link": "sub/report.txt"},
   "dirs": ["sub"],
   "special": []
@@ -106,7 +110,14 @@ data. It is never stored outside the image.
   `.Spotlight-V100`, `.Trashes`, `.TemporaryItems`, `.DocumentRevisions-V100`,
   `.finvault`) and the sweep archive subfolder are not listed.
 - Writer: `migrate`. Readers: `verify`, `unlock` (checks it exists).
-- An unknown `schema_version` stops `verify` with "update finvault".
+- Version 2 records creation and modification times in nanoseconds since the Unix epoch
+  for every regular file and subfolder. Symlinks are checked by target. The volume root
+  is excluded because macOS and the sweep can create entries there.
+- `verify` still reads version 1, which has no `times` and checks no dates. A version 2
+  list with missing dates is damaged. An unknown version stops `verify` with "update finvault".
+- The temporary migration copy gets the source dates before comparison. The read-only
+  archive can lose creation dates, so only its creation-date comparison is skipped.
+  Checks of the `.plain` originals still include both dates.
 
 ## Migration markers: `<volume>/.finvault/copy-in-progress` and `migration-complete`
 

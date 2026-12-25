@@ -108,6 +108,40 @@ class HdiutilIntegrationTest(TempDirTest):
         # and fake_deps' no-op sleep would run every retry in the same instant.
         return cfg, dataclasses.replace(fake_deps(self.platform, passphrase), sleep=time.sleep)
 
+    def test_attach_over_mode_zero_mountpoint(self) -> None:
+        cfg, deps = self.make_vault("mount", "integration passphrase")
+        vault.init(cfg, deps, "docs")
+        mount = Path(cfg.folder("docs").path)
+        mount.rename(mount.with_suffix(".plain"))
+        mount.mkdir(mode=0)
+        self.assertEqual(mount.stat().st_mode & 0o777, 0)
+        self.platform.attach(cfg.image_path(cfg.folder("docs")), str(mount), deps.ask_passphrase())
+        self.assertTrue(mount.is_mount())
+        (mount / "inside").touch()
+        self.assertEqual(vault.lock(cfg, deps, skip_sweep=True).exit_code, 0)
+        self.assertFalse(mount.is_mount())
+        self.assertEqual(mount.stat().st_mode & 0o777, 0)
+
+    def test_apfs_utime_moves_creation_date_back_and_keeps_mtime_ns(self) -> None:
+        cfg, deps = self.make_vault("dates", "integration passphrase")
+        vault.init(cfg, deps, "docs")
+        mount = Path(cfg.folder("docs").path)
+        mount.rename(mount.with_suffix(".plain"))
+        mount.mkdir()
+        self.platform.attach(cfg.image_path(cfg.folder("docs")), str(mount), deps.ask_passphrase())
+        self.assertTrue(mount.is_mount())
+        (mount / "folder").mkdir()
+        (mount / "folder/doc").touch()
+        birth = 946_684_800_000_000_000
+        edited = 1_672_531_200_123_456_789
+        for path in (mount / "folder/doc", mount / "folder"):
+            with self.subTest(path=path):
+                os.utime(path, ns=(edited, birth))
+                os.utime(path, ns=(edited, edited))
+                self.assertEqual(path.stat().st_birthtime, birth / 1_000_000_000)
+                self.assertEqual(path.stat().st_mtime_ns, edited)
+        self.assertEqual(vault.lock(cfg, deps, skip_sweep=True).exit_code, 0)
+
     def test_full_lifecycle(self) -> None:
         cfg, deps = self.make_vault("a", "integration passphrase a", two_folders=True)
         docs = cfg.folder("docs").path

@@ -138,6 +138,25 @@ class HcWarningTest(unittest.TestCase):
 
 
 class PassphraseTransportTest(unittest.TestCase):
+    def test_rsync_full_image_hint_protects_the_existing_image(self) -> None:
+        failed = subprocess.CompletedProcess(args=[], returncode=23, stdout=b"", stderr=b"No space left on device")
+        with (
+            mock.patch("finvault.platform.subprocess.run", return_value=failed),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            MacPlatform().rsync("/docs", "/image")
+        self.assertIn("rename the closed image aside", ctx.exception.hint)
+        self.assertIn("size", ctx.exception.hint)
+        self.assertIn("finvault init", ctx.exception.hint)
+        failed.stderr = b"Permission denied"
+        with (
+            mock.patch("finvault.platform.subprocess.run", return_value=failed),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            MacPlatform().rsync("/docs", "/image")
+        self.assertNotIn("size", ctx.exception.hint)
+        self.assertIn("permissions", ctx.exception.hint)
+
     def run_with_fake_subprocess(self, action: str) -> list[Any]:
         done = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
         with mock.patch("finvault.platform.subprocess.run", return_value=done) as run:

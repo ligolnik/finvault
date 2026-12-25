@@ -119,10 +119,41 @@ class SweepPathTest(VaultTestBase):
                 self.write("claude/paste-cache/late.txt", "private")
             detach(device)
 
-        platform.detach = write_during_close  # type: ignore[method-assign]  # a writer races the close
-        out = vault.lock(cfg, deps)
+        with mock.patch.object(platform, "detach", side_effect=write_during_close):
+            out = vault.lock(cfg, deps)
         self.assertEqual(out.exit_code, 1)
         self.assertEqual(out.data["written_while_locking"], {"history_lines": 1, "paste_files": ["late"]})
+        # Removing the paste doesn't resolve the history line whose alias vanished.
+        os.unlink(self.path("claude/paste-cache/late.txt"))
+        retry = vault.lock(cfg, deps)
+        self.assertEqual(retry.exit_code, 1, retry.data)
+        self.assertEqual(retry.data["traces_outside"], {"history_lines": 1})
+        os.symlink(cfg.folder("docs").path, alias)
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(Path(cfg.state_dir, "pending-sweep.json").exists())
+
+    def test_closed_retry_recognizes_a_damaged_line_with_a_vanished_alias(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        alias = self.path("alias")
+        os.symlink(cfg.folder("docs").path, alias)
+        self.write("claude/history.jsonl", line(alias, 1))
+        detach = platform.detach
+
+        def write_during_close(device: str) -> None:
+            if os.path.islink(alias):
+                os.unlink(alias)
+                self.write("claude/history.jsonl", b'{"display":' + line(alias, 2, "private prompt"))
+            detach(device)
+
+        with mock.patch.object(platform, "detach", side_effect=write_during_close):
+            out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
+        self.assertIn("damaged line", str(out.data["written_while_locking"]))
+        self.assertNotIn("private prompt", Path(cfg.state_dir, "pending-sweep.json").read_text())
+        retry = vault.lock(cfg, deps)
+        self.assertEqual(retry.exit_code, 1, retry.data)
+        self.assertIn("damaged line", str(retry.data["traces_outside"]))
 
     def test_closed_vault_checks_an_alias_below_a_locked_mountpoint(self) -> None:
         cfg, _platform, deps = self.setup_vault()

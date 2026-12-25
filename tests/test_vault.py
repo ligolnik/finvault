@@ -1259,7 +1259,7 @@ class LockUnlockTest(VaultTestBase):
         cfg, platform, deps = self.setup_vault()
         tries = self.busy_for(platform, 99)
         out = vault.lock(cfg, deps)
-        self.assertEqual(out.exit_code, 1)
+        self.assertEqual(out.exit_code, EXIT_BUSY)
         self.assertEqual(len(tries), 2 * vault.DETACH_ATTEMPTS)
         self.assertEqual(sorted(f["name"] for f in out.data["failed"]), ["docs", "notes"])  # type: ignore[union-attr, index]
 

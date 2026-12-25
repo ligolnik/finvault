@@ -30,12 +30,14 @@ from finvault.errors import (
     ConcurrentChangeError,
     FinvaultError,
 )
-from finvault.jsonutil import as_dict
-from finvault.pathutil import same_path
+from finvault.jsonutil import as_dict, as_list
+from finvault.pathutil import fsync_dir, is_under, same_path, write_temp_beside
 from finvault.platform import Attached, BusyTerminal, Platform, Process, match_terminals, size_mb
 
 STATE_SCHEMA_VERSION = 1
 STATE_MARKER = "vault.json"
+PENDING_SWEEP = "pending-sweep.json"
+PENDING_SCHEMA_VERSION = 1
 DIR_MODE = 0o700
 LOCKED_MODE = 0o000
 MIN_PASSPHRASE_LEN = 12
@@ -163,13 +165,30 @@ def ensure_state(cfg: Config) -> None:
 
 def attached_by_folder(cfg: Config, deps: Deps) -> dict[str, Attached]:
     """This vault's attached images, keyed by folder name (matched on image path)."""
-    attached = deps.platform.attached_images()
+    return _by_folder(cfg, deps.platform.attached_images())
+
+
+def _by_folder(cfg: Config, attached: list[Attached]) -> dict[str, Attached]:
+    by_path = {a.image_path: a for a in attached}
     out: dict[str, Attached] = {}
     for folder in cfg.folders:
-        image = os.path.realpath(cfg.image_path(folder))
-        for att in attached:
-            if att.image_path == image:
-                out[folder.name] = att
+        image = by_path.get(os.path.realpath(cfg.image_path(folder)))
+        if image is not None:
+            out[folder.name] = image
+    return out
+
+
+def _lock_images(cfg: Config, attached: list[Attached]) -> dict[str, Attached]:
+    """Include vault-owned verification mounts. A mountpoint alone never proves ownership."""
+    out = _by_folder(cfg, attached)
+    state = os.path.realpath(cfg.state_dir)
+    mnt = os.path.join(state, "mnt")
+    for image in attached:
+        if image in out.values() or not is_under(image.image_path, state):
+            continue
+        if any(mp != mnt and is_under(mp, mnt) for mp in image.mount_points):
+            # A relative path with a slash can't collide with a configured folder name.
+            out["./" + os.path.relpath(image.image_path, state)] = image
     return out
 
 
@@ -184,10 +203,6 @@ def _mode(path: str) -> int | None:
         return stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError:
         return None
-
-
-def _is_empty_dir(path: str) -> bool:
-    return os.path.isdir(path) and not os.listdir(path)
 
 
 def _detach_image(cfg: Config, deps: Deps, image: str) -> None:
@@ -747,19 +762,21 @@ def unlock(cfg: Config, deps: Deps) -> Outcome:
 # ------------------------------------------------------------------- lock
 
 
-def _settled_after_detach(cfg: Config, deps: Deps, closed: list[str]) -> dict[str, Attached]:
+def _settled_after_detach(cfg: Config, deps: Deps, closed: list[str]) -> tuple[dict[str, Attached], set[str]]:
     """Attached images once the ones just closed have left ``hdiutil info``.
 
     The list can lag a detach for a moment; a folder still on it is never set to
     mode 000, so wait (up to ``DETACH_SETTLE_SEC``) rather than skip it.
     """
-    att = attached_by_folder(cfg, deps)
     waited = 0.0
-    while any(name in att for name in closed) and waited < DETACH_SETTLE_SEC:
+    while True:
+        attached = deps.platform.attached_images()
+        att = _lock_images(cfg, attached)
+        if not any(name in att for name in closed) or waited >= DETACH_SETTLE_SEC:
+            # Exclude every live mount from the leftover check, even another vault's.
+            return att, {mp for image in attached for mp in image.mount_points}
         deps.sleep(DETACH_POLL_SEC)
         waited += DETACH_POLL_SEC
-        att = attached_by_folder(cfg, deps)
-    return att
 
 
 def _not_mode_000(
@@ -787,44 +804,69 @@ def _not_mode_000(
     return names
 
 
-def _lock_closed_vault(cfg: Config, deps: Deps, *, skip_sweep: bool) -> Outcome:
-    """``lock`` with every image already closed: relock mountpoints and look for traces left outside.
+def _has_source_files(path: str) -> bool:
+    """Check a closed source without opening up a protected mountpoint."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if stat.S_IMODE(info.st_mode) == LOCKED_MODE:
+            # APFS counts directory entries in st_nlink, including . and ..
+            return info.st_nlink > 2
+        return bool(os.listdir(path))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise FinvaultError(f"can't inspect {path}: {exc}", "restore access and run finvault lock again") from exc
 
-    Nothing can be swept while the archive is closed, so traces found here are
-    reported with the advice to unlock and lock again, never as a clean lock.
-    """
-    att = attached_by_folder(cfg, deps)
-    already = _relock_mountpoints(cfg, deps, att)
-    data: dict[str, object] = {"locked": [], "already_locked": already, "sweep": None}
-    not_locked = _not_mode_000(cfg, deps, att, [], [])
-    if not_locked:
-        data["not_mode_000"] = not_locked
-    outside: dict[str, object] = {}
-    if cfg.sweep is not None and not skip_sweep:
-        # Session ids and archived pastes can't be read while closed; what the
-        # shared files themselves show is still checked.
-        outside = sw.traces_left(cfg.sweep, cfg.vault_paths(), set(), set())
-        if outside:
-            data["traces_outside"] = outside
-            deps.warn(f"vault traces are outside the vault ({', '.join(sorted(outside))}); {_sweep_hint(cfg)}")
-    return Outcome(data, EXIT_FAILURE if outside or not_locked else EXIT_OK)
+
+def _migration_step(cfg: Config, folder: Folder) -> str | None:
+    """The next step for a source whose image is closed or missing."""
+    name = folder.name
+    if not os.path.isdir(cfg.image_path(folder)):
+        return f"run finvault init {name} and finvault migrate {name}, then finvault lock"
+    if _has_source_files(folder.path):
+        return f"run finvault migrate {name}, then finvault lock"
+    return None
+
+
+def _not_in_vault(cfg: Config, att: dict[str, Attached]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for folder in cfg.folders:
+        if folder.name in att:
+            continue
+        try:
+            os.lstat(folder.path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise FinvaultError(
+                f"can't inspect {folder.path}: {exc}", "restore access and run finvault lock again"
+            ) from exc
+        step = _migration_step(cfg, folder)
+        if step:
+            out.append({"name": folder.name, "path": folder.path, "next": step})
+    return out
 
 
 def _sweep_hint(cfg: Config) -> str:
-    """The next step for vault traces found outside while every image is closed.
+    """An initialized archive with plain files still needs migration before unlock can work."""
+    assert cfg.sweep is not None
+    archive = cfg.folder(cfg.sweep.archive_folder)
+    return _migration_step(cfg, archive) or "unlock, then lock to sweep them"
 
-    Unlocking sweeps nothing until the sweep archive folder has an image, so a
-    vault set up but never migrated is told to create that one first.
-    """
-    if cfg.sweep is not None:
-        archive = cfg.folder(cfg.sweep.archive_folder)
-        if not os.path.isdir(cfg.image_path(archive)):
-            name = archive.name
-            return (
-                f"{name}, the folder the sweep moves them into, has no image yet; "
-                f"run finvault init {name} and finvault migrate {name}, then finvault lock"
-            )
-    return "unlock, then lock to sweep them"
+
+def _mnt_leftovers(cfg: Config, mounted: set[str]) -> list[str]:
+    """Never descend into, remove or change an unexpected entry, even an empty folder."""
+    root = os.path.join(os.path.realpath(cfg.state_dir), "mnt")
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return [root]
+        return [os.path.join(root, n) for n in sorted(os.listdir(root)) if os.path.join(root, n) not in mounted]
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise FinvaultError(f"can't inspect {root}: {exc}", "restore access and run finvault lock again") from exc
 
 
 def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> list[str]:
@@ -836,13 +878,12 @@ def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> li
         if os.path.islink(f.path):
             # chmod would change the link's target; _not_mode_000 reports it instead.
             continue
-        if _mode(f.path) == LOCKED_MODE:
-            done.append(f.name)
-        elif _is_empty_dir(f.path):
-            os.chmod(f.path, LOCKED_MODE)
-            done.append(f.name)
-        else:
+        if _has_source_files(f.path):
             deps.warn(f"{f.path} has files but its image is closed; left as is (migrate it, or move them in)")
+            continue
+        if _mode(f.path) != LOCKED_MODE:
+            os.chmod(f.path, LOCKED_MODE)
+        done.append(f.name)
     return done
 
 
@@ -897,7 +938,7 @@ def _require_history_released(cfg: Config, deps: Deps) -> None:
         raise FinvaultError(
             f"{len(holders)} process(es) keep {cfg.sweep.history} open; rewriting it now would lose what they "
             "write next",
-            "quit them (see busy), or use lock --skip-sweep to close without sweeping, then run it again",
+            "quit them (see busy), or use lock --skip-sweep, then unlock, then lock to sweep",
             EXIT_BUSY,
             {"busy": _busy_report(holders)},
         )
@@ -928,7 +969,7 @@ def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, obje
             if not plan.is_complete():
                 raise FinvaultError(
                     "the sweep can't check everything it must move; nothing was closed",
-                    "fix each problem listed (unlock every folder first), or use lock --skip-sweep, then lock again",
+                    "fix the problems (unlock every folder first), or use lock --skip-sweep, then unlock, then lock",
                     details={"problems": list(plan.problems)},
                 )
             if plan.is_empty():
@@ -962,22 +1003,148 @@ def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, obje
     )
 
 
-def _require_archive_unlocked(cfg: Config, att: dict[str, Attached]) -> None:
+def _require_archive_unlocked(cfg: Config, att: dict[str, Attached], *, locking: bool = False) -> None:
     assert cfg.sweep is not None
     folder = cfg.folder(cfg.sweep.archive_folder)
     if not is_unlocked_at_path(folder, att.get(folder.name)):
+        hint = _migration_step(cfg, folder) if locking else None
         raise FinvaultError(
             f"the sweep archive lives in {folder.name}, which is not unlocked",
-            "run finvault unlock first (or lock --skip-sweep to close without sweeping)",
+            hint or "run finvault unlock first (or use lock --skip-sweep, then unlock, then lock)",
+            details={"not_in_vault": _not_in_vault(cfg, att)} if locking else None,
         )
+
+
+# Values are identifiers or paths only. Never persist a plan, history lines or file contents.
+PendingSweep = dict[str, set[str]]
+_PENDING_KEYS = frozenset(
+    {
+        "paste_files",
+        "file_history_folders",
+        "history",
+        "projects",
+        "scratch_folders",
+        "leftover_temps",
+        "unreadable",
+        "unverified",
+    }
+)
+
+
+def _load_pending(cfg: Config) -> PendingSweep:
+    path = os.path.join(cfg.state_dir, PENDING_SWEEP)
+    hint = "check the pending sweep file, then unlock and lock again"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise FinvaultError(f"{path} is not a regular file", hint)
+            data = as_dict(json.load(fh))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise FinvaultError(f"cannot read {path}: {exc}", hint) from None
+    version = data.pop("schema_version", None) if data else None
+    if data is None or type(version) is not int or version != PENDING_SCHEMA_VERSION:
+        raise FinvaultError(f"{path} has an unknown format", "check the file or update finvault")
+    pending: PendingSweep = {}
+    for key, value in data.items():
+        names = as_list(value)
+        if key not in _PENDING_KEYS or not names:
+            raise FinvaultError(f"invalid pending sweep list in {path}", hint)
+        for name in names:
+            if not isinstance(name, str) or not name or "\x00" in name:
+                raise FinvaultError(f"invalid pending sweep name in {path}", hint)
+            if key in ("paste_files", "file_history_folders"):
+                if "/" in name or name in (".", ".."):
+                    raise FinvaultError(f"invalid pending sweep name in {path}", hint)
+            elif not os.path.isabs(name):
+                raise FinvaultError(f"invalid pending sweep path in {path}", hint)
+            pending.setdefault(key, set()).add(name)
+    if not pending:
+        raise FinvaultError(f"empty pending sweep file at {path}", hint)
+    return pending
+
+
+def _save_pending(cfg: Config, pending: PendingSweep) -> None:
+    path = os.path.join(cfg.state_dir, PENDING_SWEEP)
+    try:
+        if pending:
+            if not os.path.exists(_marker_path(cfg)):
+                ensure_state(cfg)
+            data = {"schema_version": PENDING_SCHEMA_VERSION, **{k: sorted(v) for k, v in pending.items()}}
+            tmp = write_temp_beside(path, (json.dumps(data) + "\n").encode(), 0o600)
+            try:
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        else:
+            os.unlink(path)
+        fsync_dir(cfg.state_dir)
+    except OSError as exc:
+        raise FinvaultError(
+            f"cannot update {path}: {exc}", "check free space and permissions, then unlock and lock again"
+        ) from exc
+
+
+def _check_traces(
+    cfg: Config,
+    pending: PendingSweep,
+    plan: sw.SweepPlan | None,
+    initial_backups: set[str] | None,
+) -> dict[str, object]:
+    """A closed image hides the archive's hashes and the projects' session ids."""
+    assert cfg.sweep is not None
+    sessions = pending.get("file_history_folders", set())
+    pastes = pending.get("paste_files", set())
+    projects = pending.get("projects", set())
+    if plan is not None:
+        # Re-evaluate unresolved backups against fresh project membership. A
+        # transcript for an unrelated project may only have appeared since lock.
+        if initial_backups is not None:
+            initial_backups = initial_backups - sessions
+        sessions = plan.session_ids
+        pastes = pastes | plan.paste_hashes
+    left = sw.traces_left(
+        cfg.sweep,
+        cfg.vault_paths(),
+        sessions,
+        pastes,
+        before_close=plan.paths if plan is not None else None,
+        initial_backups=initial_backups,
+        pending_projects=projects,
+    )
+    if plan is None:
+        # Restoring access to a cache doesn't recover the identifiers hidden
+        # in the closed archive and projects. It still needs an unlocked pass.
+        unverified = pending.get("unverified", set()) | pending.get("unreadable", set())
+        if unverified:
+            left["unverified"] = sorted(unverified)
+    # A changed glob must not hide a path previously identified as a trace.
+    for key in ("scratch_folders", "leftover_temps"):
+        remaining = {p for p in pending.get(key, set()) if os.path.lexists(p)}
+        if remaining:
+            left[key] = sorted(remaining | {str(p) for p in as_list(left.get(key)) or []})
+    if left:
+        # A damaged line is reported under problems. Persist only the history path.
+        if "history_lines" in left or "problems" in left:
+            pending.setdefault("history", set()).add(cfg.sweep.history)
+            if projects:
+                pending["projects"] = projects
+        for key, value in left.items():
+            if key in _PENDING_KEYS:
+                pending.setdefault(key, set()).update(str(n) for n in as_list(value) or [])
+        _save_pending(cfg, pending)
+    return left
 
 
 @_exclusive
 def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = False) -> Outcome:
     check_state(cfg)
-    att = attached_by_folder(cfg, deps)
-    if not att:
-        return _lock_closed_vault(cfg, deps, skip_sweep=skip_sweep)
+    initial_backups = sw.backup_names(cfg.sweep) if cfg.sweep and not skip_sweep else None
+    att = _lock_images(cfg, deps.platform.attached_images())
+    open_folders = {f.name: f for f in cfg.folders if is_unlocked_at_path(f, att.get(f.name))}
 
     killed: list[str] = []
     procs = _open_in_vault(deps, att)
@@ -1006,37 +1173,64 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
 
     sweep_report: dict[str, object] | None = None
     last_plan: sw.SweepPlan | None = None
-    if cfg.sweep is not None and not skip_sweep:
-        _require_archive_unlocked(cfg, att)
-        sweep_report, last_plan = _run_sweep(cfg, deps, command="lock")
+    pending = _load_pending(cfg)
+    if cfg.sweep is not None and open_folders:
+        if skip_sweep:
+            pending.setdefault("unverified", set()).add(cfg.folder(cfg.sweep.archive_folder).path)
+            _save_pending(cfg, pending)
+            deps.warn("sweep skipped. Run finvault unlock, then lock to sweep and verify the shared files")
+        else:
+            _require_archive_unlocked(cfg, att, locking=True)
+            sweep_report, last_plan = _run_sweep(cfg, deps, command="lock")
+    elif pending and cfg.sweep is None and not skip_sweep:
+        raise FinvaultError("a sweep is still pending", "restore the [sweep] settings, then unlock and lock again")
 
     locked: list[str] = []
-    failed: list[dict[str, str]] = []
-    for name in att:
+    failed: list[dict[str, object]] = []
+    for name, image in att.items():
+        if last_plan is not None and cfg.sweep is not None and name in open_folders:
+            sw.collect_project_sessions(cfg.sweep, (open_folders[name].path,), last_plan)
+            if not last_plan.is_complete():
+                failed.append({"name": name, "reason": "; ".join(last_plan.problems) + ". Unlock and lock again"})
+                continue
         try:
-            _detach_image(cfg, deps, cfg.image_path(cfg.folder(name)))
+            _detach_image(cfg, deps, image.image_path)
             locked.append(name)
         except FinvaultError as exc:
-            failed.append({"name": name, "reason": str(exc)})
-    att_after = _settled_after_detach(cfg, deps, locked)
+            failed.append({"name": name, "reason": str(exc), "busy": exc.exit_code == EXIT_BUSY})
+    att_after, mounted = _settled_after_detach(cfg, deps, locked)
+    for name in att_after:
+        if not any(item["name"] == name for item in failed):
+            failed.append({"name": name, "reason": "image is still open. Run finvault lock again"})
     relocked = _relock_mountpoints(cfg, deps, att_after)
     not_locked = _not_mode_000(cfg, deps, att_after, locked, relocked)
-    data: dict[str, object] = {
-        "locked": locked,
-        "mode_000": relocked,
-        "failed": failed,
-        "sweep": sweep_report,
-        "killed": killed,
-        "terminals": _term_report(terms),
-    }
+    unprotected = _not_in_vault(cfg, att_after)
+    leftovers = _mnt_leftovers(cfg, mounted)
+    data: dict[str, object] = {"locked": [n for n in locked if n not in att_after], "sweep": sweep_report}
+    if att or failed:
+        data["failed"] = failed
+    if att:
+        data.update(mode_000=relocked, killed=killed, terminals=_term_report(terms))
+    else:
+        data["already_locked"] = relocked
+    if unprotected:
+        data["not_in_vault"] = unprotected
+    if leftovers:
+        data["mnt_leftovers"] = leftovers
+        deps.warn(f"inspect the entries under {cfg.mnt_dir} and move them somewhere safe, then run finvault lock again")
+    if not_locked:
+        data["not_mode_000"] = not_locked
     left: dict[str, object] = {}
-    if last_plan is not None and cfg.sweep is not None:
-        # A session can still write about the vault after the last sweep pass
-        # (history, pastes, backups, scratch); say so rather than report a clean lock.
-        left = sw.traces_left(
-            cfg.sweep, cfg.vault_paths(), last_plan.session_ids, last_plan.paste_hashes, last_plan.paths
-        )
-        if left:
+    if cfg.sweep is not None and not skip_sweep:
+        left = _check_traces(cfg, pending, last_plan, initial_backups)
+        if "unreadable" in left:
+            deps.warn("check permissions on the unreadable paths, then unlock and lock again")
+        if "history_lines" in left and "projects" in pending:
+            deps.warn("restore the missing project aliases listed in pending-sweep.json, then unlock and lock again")
+        if left and last_plan is None:
+            data["traces_outside"] = left
+            deps.warn(f"vault traces are outside the vault ({', '.join(sorted(left))}); {_sweep_hint(cfg)}")
+        elif left:
             data["written_while_locking"] = left
             if "history_lines" in left:
                 data["history_lines_written_while_locking"] = left["history_lines"]
@@ -1044,9 +1238,15 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
                 "vault traces were written while locking and are still outside the vault "
                 f"({', '.join(sorted(left))}); close the session writing them, then unlock and lock again"
             )
-    if not_locked:
-        data["not_mode_000"] = not_locked
-    return Outcome(data, EXIT_FAILURE if failed or left or not_locked else EXIT_OK)
+    # Every remaining attachment is already in failed. A closed folder with
+    # the wrong mode is an independent failure, even if another image is busy.
+    if left or unprotected or leftovers or any(name not in att_after for name in not_locked):
+        return Outcome(data, EXIT_FAILURE)
+    if failed:
+        return Outcome(data, EXIT_BUSY if all(item.get("busy") for item in failed) else EXIT_FAILURE)
+    if last_plan is not None and pending:
+        _save_pending(cfg, {})
+    return Outcome(data)
 
 
 # ----------------------------------------------------------------- status
@@ -1054,9 +1254,12 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
 
 def status(cfg: Config, deps: Deps) -> Outcome:
     check_state(cfg)
-    att = attached_by_folder(cfg, deps)
+    att = _lock_images(cfg, deps.platform.attached_images())
     folders: list[dict[str, object]] = []
     warnings: list[str] = []
+    for name, image in att.items():
+        if name.startswith("./"):
+            warnings.append(f"{name} is still open at {', '.join(image.mount_points)}. Run finvault lock")
     for f in cfg.folders:
         a = att.get(f.name)
         mode = _mode(f.path)
@@ -1071,8 +1274,10 @@ def status(cfg: Config, deps: Deps) -> Outcome:
         if a is not None:
             entry["busy_processes"] = len(_open_in_vault(deps, {f.name: a}))
             if not is_unlocked_at_path(f, a):
-                warnings.append(f"{f.name} is unlocked at {', '.join(a.mount_points)}, not at {f.path}")
-        elif entry["image"] and mode not in (None, LOCKED_MODE) and os.path.isdir(f.path) and os.listdir(f.path):
+                warnings.append(
+                    f"{f.name} is unlocked at {', '.join(a.mount_points)}, not at {f.path}. Run finvault lock"
+                )
+        elif entry["image"] and _has_source_files(f.path):
             warnings.append(f"{f.path} holds files while its image is closed")
         folders.append(entry)
     pending: dict[str, object] | None = None
@@ -1085,7 +1290,8 @@ def status(cfg: Config, deps: Deps) -> Outcome:
             warnings.extend(plan.warnings)
         except ConcurrentChangeError:
             pending = {"error": "history changed while reading; run status again"}
-        if not att and pending.get("history_lines"):
+        archive = cfg.folder(cfg.sweep.archive_folder)
+        if not is_unlocked_at_path(archive, att.get(archive.name)) and pending.get("history_lines"):
             warnings.append(f"vault history lines are waiting outside the vault; {_sweep_hint(cfg)}")
     data: dict[str, object] = {
         "folders": folders,

@@ -115,6 +115,7 @@ TRACE_NAMES = {
     "scratch_folders": "scratch folders",
     "leftover_temps": "leftover temp files",
     "unreadable": "couldn't check",
+    "unverified": "needs an unlocked sweep",
 }
 
 
@@ -138,6 +139,13 @@ def _reasons(title: str, items: list[dict[str, object]]) -> Lines:
     if not items:
         return []
     return [title] + [f"  {item.get('name')}: {item.get('reason')}" for item in items]
+
+
+def _not_in_vault(payload: dict[str, object], view: _View) -> Lines:
+    return [
+        f"Not in the vault: {item.get('name')} ({view.path(item.get('path'))}) — {item.get('next')}"
+        for item in _dicts(payload.get("not_in_vault"))
+    ]
 
 
 def _problems(value: object) -> Lines:
@@ -185,6 +193,7 @@ def _error(payload: dict[str, object], view: _View) -> Lines:
     if killed:
         out.append(f"Ended terminals: {', '.join(killed)}")
     out += _problems(payload.get("problems"))
+    out += _not_in_vault(payload, view)
     diff = as_dict(payload.get("diff"))
     if diff is not None:
         out += _diff(diff, view)
@@ -234,21 +243,28 @@ def _status(payload: dict[str, object], view: _View) -> Lines:
 
 def _lock(payload: dict[str, object], view: _View) -> Lines:
     out: Lines = []
+    failed = _dicts(payload.get("failed"))
+    busy = [str(item.get("name")) for item in failed if item.get("busy")]
+    if busy:
+        out.append(f"Still open (busy): {', '.join(busy)}. Wait a minute, then run finvault lock again.")
     locked = _strs(payload.get("locked"))
     already = _strs(payload.get("already_locked"))
     if locked:
         out.append(f"Locked: {', '.join(locked)}")
     if already:
         out.append(f"Already locked: {', '.join(already)}")
-    if not locked and not already:
-        out.append("Nothing to lock")
     sweep = as_dict(payload.get("sweep"))
     if sweep is not None:
         out += _sweep_lines(sweep, "Swept into the vault", "Deleted", "Sweep: nothing to move")
     killed = _strs(payload.get("killed"))
     if killed:
         out.append(f"Ended terminals: {', '.join(killed)}")
-    out += _reasons("Could not close:", _dicts(payload.get("failed")))
+    out += _reasons("Could not close:", [item for item in failed if not item.get("busy")])
+    out += _not_in_vault(payload, view)
+    leftovers = _strs(payload.get("mnt_leftovers"))
+    if leftovers:
+        out.append("Inspect these temporary entries and move them somewhere safe, then run finvault lock again:")
+        out += [f"  {view.path(path)}" for path in leftovers]
     late = as_dict(payload.get("written_while_locking"))
     if late:
         out.append("Written while locking, still outside the vault (unlock and lock again):")
@@ -260,7 +276,7 @@ def _lock(payload: dict[str, object], view: _View) -> Lines:
     not_000 = _strs(payload.get("not_mode_000"))
     if not_000:
         out.append(f"Still attached or not set to mode 000: {', '.join(not_000)} (run finvault lock again)")
-    return out
+    return out or ["Nothing to lock"]
 
 
 def _unlock(payload: dict[str, object], view: _View) -> Lines:

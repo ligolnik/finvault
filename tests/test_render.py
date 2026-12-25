@@ -164,6 +164,33 @@ class RenderTest(unittest.TestCase):
         out = text({"ok": True, "command": "lock", "locked": [], "already_locked": ["docs"], "sweep": None})
         self.assertEqual(out, "Already locked: docs\n")
 
+    def test_lock_leads_with_images_still_open_when_busy(self) -> None:
+        failed = [{"name": name, "reason": "Resource busy", "busy": True} for name in ("docs", "notes")]
+        out = text({"command": "lock", "ok": False, "locked": [], "failed": failed})
+        self.assertEqual(
+            out.splitlines()[0], "Still open (busy): docs, notes. Wait a minute, then run finvault lock again."
+        )
+        self.assertNotIn("Nothing to lock", out)
+        other = text({"command": "lock", "failed": [{"name": "notes", "reason": "try again"}]})
+        self.assertTrue(other.startswith("Could not close:"))
+
+    def test_lock_names_unprotected_sources_and_temporary_entries(self) -> None:
+        step = "run finvault init docs and finvault migrate docs, then finvault lock"
+        out = text(
+            {
+                "command": "lock",
+                "ok": False,
+                "not_in_vault": [{"name": "docs", "path": f"{HOME}/Docs", "next": step}],
+                "mnt_leftovers": [f"{HOME}/state/mnt/notes-copy"],
+                "traces_outside": {"unverified": [f"{HOME}/Docs"]},
+            }
+        )
+        self.assertIn(f"Not in the vault: docs (~/Docs) — {step}", out)
+        self.assertIn("~/state/mnt/notes-copy", out)
+        self.assertIn("move", out)
+        self.assertIn("needs an unlocked sweep: ~/Docs", out)
+        self.assertNotIn("Nothing to lock", out)
+
     def test_unlock_init_migrate_archive(self) -> None:
         self.assertEqual(
             text(

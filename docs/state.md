@@ -1,8 +1,7 @@
 # finvault state files
 
-finvault writes two kinds of state. Both are owned by `src/finvault/vault.py`
-(the state marker) and `src/finvault/manifest.py` (checksum lists); no other
-module writes them.
+`src/finvault/vault.py` writes the state marker. `src/finvault/manifest.py` writes
+the checksum list and migration completion marker inside each image.
 
 ## State folder layout
 
@@ -53,6 +52,23 @@ data. It is never stored outside the image.
   `.finvault`) and the sweep archive subfolder are not listed.
 - Writer: `migrate`. Readers: `verify`, `unlock` (checks it exists).
 - An unknown `schema_version` stops `verify` with "update finvault".
+
+## Migration completion marker: `<volume>/.finvault/migration-complete`
+
+`migrate` creates this empty, mode-600 file only after renaming the original to
+`.plain`, mounting the image at its real path and checking both copies. The
+checksum list and marker live in a real directory inside the encrypted image.
+
+Before copying, `migrate` checks the temporary mount for the marker. Its presence
+protects the image from another migration, even after rollback. A checksum list
+alone also protects an image. Older versions wrote only the list, and a failed
+final check can leave an editable image with a list but no marker.
+
+An image with neither file and no user entries is ready for its first copy.
+If it has entries, `migrate` warns and refreshes the unfinished temporary copy
+with `rsync --delete`. The volume entries listed above are excluded. Keep the
+metadata intact. To start over, rename the locked image aside and run
+`finvault init <name>` for a fresh image.
 
 ## Sweep archive: `<archive folder>/<archive_subdir>/`
 

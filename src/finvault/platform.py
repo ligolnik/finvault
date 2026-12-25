@@ -17,6 +17,7 @@ from typing import Protocol
 
 from finvault.errors import EXIT_BUSY, FinvaultError
 from finvault.jsonutil import as_dict, as_list
+from finvault.manifest import VOLUME_ENTRIES
 
 WHOLE_DISK_RE = re.compile(r"^/dev/disk[0-9]+$")
 
@@ -65,7 +66,7 @@ class Platform(Protocol):
     def detach(self, device: str) -> None: ...
     def check_passphrase(self, image: str, passphrase: str) -> bool: ...
     def create_archive(self, out: str, srcfolders: Sequence[str], volname: str, passphrase: str) -> None: ...
-    def rsync(self, src: str, dst: str) -> None: ...
+    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None: ...
     def open_files(self, path: str, *, recursive: bool = False) -> list[Process]: ...
     def hc_terminals(self) -> list[Terminal] | None: ...
     def hc_kill(self, address: str) -> None: ...
@@ -340,8 +341,13 @@ class MacPlatform:
         proc = self._run(argv, stdin=_stdin_pass(passphrase))
         self._check(proc, f"creating archive {out}", "check free disk space in the state folder")
 
-    def rsync(self, src: str, dst: str) -> None:
-        proc = self._run(["rsync", "-aE", src.rstrip("/") + "/", dst.rstrip("/") + "/"])
+    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None:
+        argv = ["rsync", "-aE"]
+        if delete:
+            # A stale copy may even have the same size and mtime as the source.
+            argv += ["--delete", "--ignore-times"]
+            argv += [f"--exclude=/{name}" for name in sorted(VOLUME_ENTRIES)]
+        proc = self._run([*argv, src.rstrip("/") + "/", dst.rstrip("/") + "/"])
         self._check(proc, f"copying {src}", "check the image has room (raise size in the config and init again)")
 
     def open_files(self, path: str, *, recursive: bool = False) -> list[Process]:

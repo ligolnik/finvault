@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 
 from finvault.errors import FinvaultError
 from finvault.jsonutil import as_dict, as_list
+from finvault.pathutil import write_temp_beside
 
 SCHEMA_VERSION = 1
 MANIFEST_DIR = ".finvault"
 MANIFEST_FILE = "manifest.json"
+MIGRATION_COMPLETE = "migration-complete"
 # Names macOS creates at a volume root; never part of the user's data.
 VOLUME_ENTRIES = frozenset(
     {MANIFEST_DIR, ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100"}
@@ -108,13 +110,22 @@ def _walk_error(err: OSError) -> None:
     ) from err
 
 
-def build_manifest(root: str, *, volume_root: bool = False, exclude: frozenset[str] = frozenset()) -> Manifest:
+FileStats = dict[str, os.stat_result]
+
+
+def build_manifest(
+    root: str, *, volume_root: bool = False, exclude: frozenset[str] = frozenset(), stats: FileStats | None = None
+) -> Manifest:
     """Hash every file under ``root``.
 
     ``volume_root`` skips macOS volume entries at the top level; ``exclude`` skips
-    further top-level names (the sweep archive folder).
+    further top-level names (the sweep archive folder). Optional pre-read stats
+    let the caller detect edits to early files while later ones are hashed.
+    They are never saved in the checksum list.
     """
     m = Manifest()
+    if stats is not None:
+        stats["."] = os.lstat(root)
     skip: frozenset[str] = (VOLUME_ENTRIES if volume_root else frozenset[str]()) | exclude
     for dirpath, dirnames, all_files in os.walk(root, topdown=True, onerror=_walk_error, followlinks=False):
         rel_dir = os.path.relpath(dirpath, root)
@@ -126,7 +137,10 @@ def build_manifest(root: str, *, volume_root: bool = False, exclude: frozenset[s
         for name in list(dirnames):
             rel = name if rel_dir == "." else os.path.join(rel_dir, name)
             full = os.path.join(dirpath, name)
-            if os.path.islink(full):
+            st = os.lstat(full)
+            if stats is not None:
+                stats[rel] = st
+            if stat.S_ISLNK(st.st_mode):
                 m.symlinks[rel] = os.readlink(full)
                 dirnames.remove(name)
             else:
@@ -135,6 +149,8 @@ def build_manifest(root: str, *, volume_root: bool = False, exclude: frozenset[s
             rel = name if rel_dir == "." else os.path.join(rel_dir, name)
             full = os.path.join(dirpath, name)
             st = os.lstat(full)
+            if stats is not None:
+                stats[rel] = st
             if stat.S_ISLNK(st.st_mode):
                 m.symlinks[rel] = os.readlink(full)
             elif stat.S_ISREG(st.st_mode):
@@ -144,6 +160,21 @@ def build_manifest(root: str, *, volume_root: bool = False, exclude: frozenset[s
     m.dirs.sort()
     m.special.sort()
     return m
+
+
+def refuse_hard_links(stats: FileStats) -> None:
+    """Group regular files by device and inode, counting only names inside the source."""
+    groups: dict[tuple[int, int], list[str]] = {}
+    for rel, st in stats.items():
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            groups.setdefault((st.st_dev, st.st_ino), []).append(rel)
+    if groups:
+        names = sorted(rel for group in groups.values() for rel in group)
+        outside = [group[0] for group in groups.values() if stats[group[0]].st_nlink > len(group)]
+        message = f"these files are hard-linked: {', '.join(names)}"
+        if outside:
+            message += f". A name outside the folder would stay readable for {', '.join(sorted(outside))}"
+        raise FinvaultError(message, "replace the extra names with copies (or symlinks), then migrate")
 
 
 @dataclass
@@ -162,6 +193,26 @@ class ManifestDiff:
             "added": len(self.added),
             "examples": (self.missing + self.changed + self.added)[:limit],
         }
+
+
+def changes_since(root: str, stats: FileStats) -> ManifestDiff:
+    """Recheck identities and write times without doing another long hash pass."""
+    diff = ManifestDiff()
+    for rel, before in stats.items():
+        try:
+            after = os.lstat(os.path.join(root, rel))
+        except (FileNotFoundError, NotADirectoryError):
+            diff.missing.append(rel)
+            continue
+        if (
+            not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or before.st_size != after.st_size
+            or before.st_nlink != after.st_nlink
+        ):
+            diff.changed.append(rel)
+    return diff
 
 
 def compare(expected: Manifest, actual: Manifest, *, check_modes: bool = True) -> ManifestDiff:
@@ -195,17 +246,49 @@ def manifest_path(volume: str) -> str:
     return os.path.join(volume, MANIFEST_DIR, MANIFEST_FILE)
 
 
-def save_manifest(volume: str, manifest: Manifest) -> None:
+def _metadata_dir(volume: str) -> str:
+    """Validate an existing metadata directory without writing to the image."""
     folder = os.path.join(volume, MANIFEST_DIR)
+    try:
+        st = os.lstat(folder)
+    except FileNotFoundError:
+        return folder
+    if not stat.S_ISDIR(st.st_mode):
+        raise FinvaultError(
+            f"{folder} is a symlink or not a folder",
+            "keep the image aside and run finvault init for a fresh one",
+        )
+    return folder
+
+
+def has_migration(volume: str) -> bool:
+    """Protect completed copies and older or already exposed images with only a list."""
+    folder = _metadata_dir(volume)
+    for name in (MIGRATION_COMPLETE, MANIFEST_FILE):
+        try:
+            os.lstat(os.path.join(folder, name))
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def save_manifest(volume: str, manifest: Manifest) -> None:
+    folder = _metadata_dir(volume)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = manifest_path(volume)
     data = json.dumps(manifest.to_json(), indent=1, sort_keys=True).encode()
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(path + ".tmp", path)
+    tmp = write_temp_beside(path, data, 0o600)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def mark_migration_complete(volume: str) -> None:
+    path = os.path.join(_metadata_dir(volume), MIGRATION_COMPLETE)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
 
 
 def load_manifest(volume: str) -> Manifest:

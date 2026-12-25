@@ -249,7 +249,7 @@ def _lock(payload: dict[str, object], view: _View) -> Lines:
         out += _traces(outside, view)
     not_000 = _strs(payload.get("not_mode_000"))
     if not_000:
-        out.append(f"Closed but not set to mode 000: {', '.join(not_000)} (run finvault lock again)")
+        out.append(f"Still attached or not set to mode 000: {', '.join(not_000)} (run finvault lock again)")
     return out
 
 

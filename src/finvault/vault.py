@@ -7,13 +7,17 @@ mountpoint or device name. Every image a vault owns lives under its own
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
+from typing import Concatenate, ParamSpec
 
 from finvault import manifest as mf
 from finvault import sweep as sw
@@ -65,6 +69,53 @@ class Outcome:
 
 
 # ------------------------------------------------------------------ state
+
+
+@contextmanager
+def _command_lock(cfg: Config) -> Generator[None, None, None]:
+    """Keep the same inode across commands. Closing the fd releases the lock even on cancellation."""
+    path = os.path.join(cfg.state_dir, "command.lock")
+    with ExitStack() as cleanup:
+        try:
+            os.makedirs(cfg.state_dir, mode=DIR_MODE, exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            cleanup.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise FinvaultError(f"{path} is not a private regular file", "move it aside and run the command again")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pid = os.pread(fd, 32, 0).partition(b"\n")[0]
+                owner = f" (pid {int(pid)})" if pid.isdigit() else ""
+                raise FinvaultError(
+                    f"another finvault command is running on this vault{owner}", "wait for it to finish", EXIT_BUSY
+                ) from None
+            previous = os.pread(fd, 32, 0)
+            if len(previous) == 32 or (previous and not previous.removesuffix(b"\n").isdigit()):
+                raise FinvaultError(f"{path} contains unexpected data", "move it aside and run the command again")
+            os.fchmod(fd, 0o600)
+            record = f"{os.getpid()}\n".encode()
+            if os.write(fd, record) != len(record):
+                raise FinvaultError(f"could not write the pid to {path}", "check free space and run the command again")
+            os.ftruncate(fd, len(record))
+        except OSError as exc:
+            raise FinvaultError(
+                f"cannot lock {path}: {exc.strerror or exc}", "check the state folder and its permissions, then retry"
+            ) from None
+        yield
+
+
+_P = ParamSpec("_P")
+
+
+def _exclusive(command: Callable[Concatenate[Config, _P], Outcome]) -> Callable[Concatenate[Config, _P], Outcome]:
+    @wraps(command)
+    def run(cfg: Config, *args: _P.args, **kwargs: _P.kwargs) -> Outcome:
+        with _command_lock(cfg):
+            return command(cfg, *args, **kwargs)
+
+    return run
 
 
 def _marker_path(cfg: Config) -> str:
@@ -264,6 +315,7 @@ def _manifest_excludes(cfg: Config, folder: Folder) -> frozenset[str]:
 # ------------------------------------------------------------------- init
 
 
+@_exclusive
 def init(cfg: Config, deps: Deps, name: str) -> Outcome:
     folder = cfg.folder(name)
     image = cfg.image_path(folder)
@@ -349,6 +401,7 @@ def _check_handoff(src: str, plain: str, expected: mf.Manifest, stats: mf.FileSt
         raise _mismatch(f"the image at {src} changed and may have newer files than {plain}", hint, image_diff)
 
 
+@_exclusive
 def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
     folder = cfg.folder(name)
     src = folder.path
@@ -388,6 +441,16 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
     tmp = tempfile.mkdtemp(prefix=f"{name}-", dir=cfg.mnt_dir)
     try:
         deps.platform.attach(image, tmp, pw)
+        mounted = {
+            att.image_path
+            for att in deps.platform.attached_images()
+            if any(same_path(mp, tmp) for mp in att.mount_points)
+        }
+        if mounted != {os.path.realpath(image)} or not deps.platform.is_mount(tmp):
+            raise FinvaultError(
+                f"cannot confirm that {image} is mounted at {tmp}",
+                "check the mounted images in Disk Utility, then run migrate again",
+            )
         _copy_into_image(deps, name, src, tmp)
         diff = mf.compare(expected, mf.build_manifest(tmp, volume_root=True))
         if not diff.ok():
@@ -418,7 +481,15 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         ) from exc
     finally:
         _detach_image(cfg, deps, image)
-        os.rmdir(tmp)
+        try:
+            os.rmdir(tmp)
+        except FileNotFoundError:
+            pass  # The temporary mountpoint already disappeared.
+        except OSError as exc:
+            raise FinvaultError(
+                f"cannot remove the temporary mountpoint {tmp}: {exc.strerror or exc}",
+                "check the mount in Disk Utility and preserve any files there before retrying migrate",
+            ) from None
 
     # 4. Rename before the last source walk so programs opening the old
     # path can no longer change the original behind that walk.
@@ -465,6 +536,7 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
 # ---------------------------------------------------------------- archive
 
 
+@_exclusive
 def archive(cfg: Config, deps: Deps) -> Outcome:
     check_state(cfg)
     plains = [(f, f.path + ".plain") for f in cfg.folders if os.path.isdir(f.path + ".plain")]
@@ -621,6 +693,7 @@ def _close_unfinished_copy(cfg: Config, deps: Deps, folder: Folder) -> str:
     return hint
 
 
+@_exclusive
 def unlock(cfg: Config, deps: Deps) -> Outcome:
     check_state(cfg)
     att = attached_by_folder(cfg, deps)
@@ -692,16 +765,17 @@ def _settled_after_detach(cfg: Config, deps: Deps, closed: list[str]) -> dict[st
 def _not_mode_000(
     cfg: Config, deps: Deps, att: dict[str, Attached], closed: list[str], relocked: list[str]
 ) -> list[str]:
-    """Closed vault folders not left as a mode-000 directory, closed now or earlier; warns about them.
+    """Warn about any attached image or closed folder not left as a mode-000 directory.
 
-    Two checks, so neither gap can hide the other:
+    Check all three cases:
+    - every attached image, including one that appeared while closing another;
     - every folder detached in this run (``closed``) that relocking did not set to 000,
       whatever is at its path or however long ``hdiutil info`` keeps listing it;
     - every closed folder whose path holds anything but a mode-000 directory
       (a plain file, a symlink, a folder with another mode). A missing path is fine:
       unlock recreates it.
     """
-    bad = {n for n in closed if n not in relocked}
+    bad = set(att) | {n for n in closed if n not in relocked}
     for f in cfg.folders:
         if f.name in att or not os.path.isdir(cfg.image_path(f)) or not os.path.lexists(f.path):
             continue
@@ -709,10 +783,7 @@ def _not_mode_000(
             bad.add(f.name)
     names = [f.name for f in cfg.folders if f.name in bad]
     if names:
-        deps.warn(
-            f"{', '.join(names)} closed but not set to mode 000 "
-            "(hdiutil still lists the image, or something else is at the folder's path); run finvault lock again"
-        )
+        deps.warn(f"{', '.join(names)} still attached or not set to mode 000; run finvault lock again")
     return names
 
 
@@ -722,9 +793,10 @@ def _lock_closed_vault(cfg: Config, deps: Deps, *, skip_sweep: bool) -> Outcome:
     Nothing can be swept while the archive is closed, so traces found here are
     reported with the advice to unlock and lock again, never as a clean lock.
     """
-    already = _relock_mountpoints(cfg, deps, {})
+    att = attached_by_folder(cfg, deps)
+    already = _relock_mountpoints(cfg, deps, att)
     data: dict[str, object] = {"locked": [], "already_locked": already, "sweep": None}
-    not_locked = _not_mode_000(cfg, deps, {}, [], [])
+    not_locked = _not_mode_000(cfg, deps, att, [], [])
     if not_locked:
         data["not_mode_000"] = not_locked
     outside: dict[str, object] = {}
@@ -878,6 +950,7 @@ def _require_archive_unlocked(cfg: Config, att: dict[str, Attached]) -> None:
         )
 
 
+@_exclusive
 def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = False) -> Outcome:
     check_state(cfg)
     att = attached_by_folder(cfg, deps)
@@ -1032,17 +1105,19 @@ def _require_sweep(cfg: Config) -> None:
 
 
 def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:
-    check_state(cfg)
-    _require_sweep(cfg)
-    assert cfg.sweep is not None
-    if dry_run:
-        plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), cfg.sweep_archive_dir())
-        return Outcome({"dry_run": True, **plan.counts()})
-    _require_archive_unlocked(cfg, attached_by_folder(cfg, deps))
-    report, _plan = _run_sweep(cfg, deps)
-    return Outcome({"dry_run": False, **report})
+    with nullcontext() if dry_run else _command_lock(cfg):
+        check_state(cfg)
+        _require_sweep(cfg)
+        assert cfg.sweep is not None
+        if dry_run:
+            plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), cfg.sweep_archive_dir())
+            return Outcome({"dry_run": True, **plan.counts()})
+        _require_archive_unlocked(cfg, attached_by_folder(cfg, deps))
+        report, _plan = _run_sweep(cfg, deps)
+        return Outcome({"dry_run": False, **report})
 
 
+@_exclusive
 def restore_history(cfg: Config, deps: Deps) -> Outcome:
     check_state(cfg)
     _require_sweep(cfg)

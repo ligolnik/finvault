@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.19 — 2026-12-25
+
+### Fixed
+
+Finding 3 from the Codex review of 0.1.15 (parts 1 and 2). Each has a regression test that fails on the old code.
+
+- Two finvault commands could run on one vault at once: a `lock` during a `migrate` closed the temporary image under the copy, so `rsync` wrote the files into a plain folder in `<state_dir>/mnt`, and an `unlock` racing a `lock` could leave a folder open while `lock` exited 0. Every command that changes state (`init`, `migrate`, `archive`, `unlock`, `lock`, `sweep` without `--dry-run`, `restore-history`) now holds an exclusive lock on `<state_dir>/command.lock`, or refuses with "another finvault command is running on this vault (pid N); wait for it to finish" (exit 3). `status` and `sweep --dry-run` take no lock.
+- `migrate` now confirms its temporary path really is the mounted image before copying anything into it.
+- `lock`'s final check covers every image of the vault that is attached when it finishes, including one that appeared while it was closing others.
+- A test that simulated "no terminal" by failing every `os.open` now fails only the `/dev/tty` open `getpass` uses.
+
 ## 0.1.18 — 2026-12-25
 
 ### Fixed

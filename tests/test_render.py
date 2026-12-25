@@ -126,7 +126,7 @@ class RenderTest(unittest.TestCase):
                 "  notes: Resource busy",
                 "Written while locking, still outside the vault (unlock and lock again):",
                 "  history lines: 1",
-                "Closed but not set to mode 000: notes (run finvault lock again)",
+                "Still attached or not set to mode 000: notes (run finvault lock again)",
             ],
         )
 
@@ -150,7 +150,7 @@ class RenderTest(unittest.TestCase):
                 "  history lines: 2",
                 "  leftover temp files: ~/.t.tmp",
                 "  paste files: abc",
-                "Closed but not set to mode 000: notes (run finvault lock again)",
+                "Still attached or not set to mode 000: notes (run finvault lock again)",
             ],
         )
 

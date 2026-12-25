@@ -83,6 +83,9 @@ class FakePlatform:
             for img, mp in self.mounts.items()
         ]
 
+    def is_mount(self, path: str) -> bool:
+        return path in self.mounts.values()
+
     def create_image(self, image: str, size_mb: int, volname: str, passphrase: str) -> None:
         self.calls.append(("create", image, str(size_mb), volname))
         os.makedirs(self._content(image))

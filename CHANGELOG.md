@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.17 — 2026-12-25
+
+### Fixed
+
+Findings 23 and 24 from the Codex review of 0.1.15. Each has a regression test that fails on the old code.
+
+- `unlock` set every closed folder writable before asking for the passphrase, so anything writing there during the prompt wrote plain text to disk, and a cancelled prompt left such a folder writable without a word. It now asks for and checks the passphrase while every folder is still mode 000, then opens each folder only right before attaching its image. On any failure or Ctrl-C the folder is set back to 000, and files written into it meanwhile are named in a warning ("they're outside the vault"), never deleted.
+- Passphrase prompts fell back to reading possibly echoed standard input when no terminal was available, so a script or agent could pipe a passphrase in. They now refuse: "the passphrase must be typed at a terminal; run finvault <command> in a terminal window".
+
 ## 0.1.16 — 2026-12-25
 
 ### Fixed

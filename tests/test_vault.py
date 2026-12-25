@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import getpass
 import io
 import json
@@ -21,6 +22,15 @@ from finvault.config import Config, Folder
 from finvault.errors import EXIT_BUSY, EXIT_MISMATCH, FinvaultError
 from finvault.platform import Attached, MacPlatform, Process, Terminal
 from tests.helpers import PASSPHRASE, FakePlatform, TempDirTest, fake_deps, make_config
+
+_real_open = os.open
+
+
+def no_tty_open(path: str, *args: object, **kwargs: object) -> int:
+    """Fail only the controlling-terminal open getpass tries, like a session with no terminal."""
+    if path == "/dev/tty":
+        raise OSError("no terminal")
+    return _real_open(path, *args, **kwargs)  # type: ignore[arg-type]  # pass-through of os.open's own arguments
 
 
 def mode(path: str) -> int:
@@ -1228,6 +1238,181 @@ class LockUnlockTest(VaultTestBase):
             vault.verify(cfg, deps)
 
 
+class CommandOverlapTest(VaultTestBase):
+    def test_only_writers_to_the_same_vault_refuse_a_busy_lock(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        other = self.vault_config("b")
+        path = Path(cfg.state_dir, "command.lock")
+        with path.open("w+") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write("4321\n")
+            holder.flush()
+            self.assertEqual(vault.status(cfg, deps).exit_code, 0)
+            self.assertEqual(vault.verify(cfg, deps).exit_code, 0)
+            self.assertEqual(vault.sweep(cfg, deps, dry_run=True).exit_code, 0)
+            self.assertTrue(vault.init(other, deps, "docs").data["created"])
+            for name, command in (
+                ("init", lambda: vault.init(cfg, deps, "docs")),
+                ("migrate", lambda: vault.migrate(cfg, deps, "notes")),
+                ("archive", lambda: vault.archive(cfg, deps)),
+                ("unlock", lambda: vault.unlock(cfg, deps)),
+                ("sweep", lambda: vault.sweep(cfg, deps, dry_run=False)),
+                ("restore-history", lambda: vault.restore_history(cfg, deps)),
+                ("lock", lambda: vault.lock(cfg, deps, force=True, skip_sweep=True)),
+            ):
+                with self.subTest(command=name):
+                    with self.assertRaises(FinvaultError) as ctx:
+                        command()
+                    self.assertEqual(ctx.exception.exit_code, EXIT_BUSY)
+                    self.assertEqual(
+                        ctx.exception.message, "another finvault command is running on this vault (pid 4321)"
+                    )
+                    self.assertIn("wait for it to finish", ctx.exception.hint)
+            self.assertEqual(path.read_text(), "4321\n")
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertEqual(mode(str(path)), 0o600)
+
+    def test_lock_cannot_detach_images_during_migration(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+        vault.migrate(cfg, deps, "docs")
+        vault.init(cfg, deps, "notes")
+
+        def try_lock_then_copy(src: str, dst: str) -> None:
+            with self.assertRaises(FinvaultError) as ctx:
+                vault.lock(cfg, deps)
+            self.assertEqual(ctx.exception.exit_code, EXIT_BUSY)
+            self.assertIn(f"(pid {os.getpid()})", ctx.exception.message)
+            self.assertEqual(set(vault.attached_by_folder(cfg, deps)), {"docs", "notes"})
+            FakePlatform.rsync(platform, src, dst)
+
+        with mock.patch.object(platform, "rsync", side_effect=try_lock_then_copy):
+            self.assertEqual(vault.migrate(cfg, deps, "notes").exit_code, 0)
+        self.assertEqual(os.listdir(cfg.mnt_dir), [])
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+
+    def test_command_lock_preserves_unexpected_files_and_link_targets(self) -> None:
+        cfg = self.vault_config()
+        deps = fake_deps(FakePlatform())
+        os.mkdir(cfg.state_dir)
+        path = Path(cfg.state_dir, "command.lock")
+        target = self.write("elsewhere", "keep")
+        for link in (os.symlink, os.link):
+            with self.subTest(link=link):
+                link(target, path)
+                with self.assertRaises(FinvaultError) as ctx:
+                    vault.init(cfg, deps, "docs")
+                self.assertTrue(ctx.exception.hint)
+                self.assertEqual(Path(target).read_text(), "keep")
+            path.unlink()
+        path.write_text("keep")
+        with self.assertRaises(FinvaultError):
+            vault.init(cfg, deps, "docs")
+        self.assertEqual(path.read_text(), "keep")
+
+    def test_interrupted_init_releases_the_lock_without_replacing_the_file(self) -> None:
+        cfg = self.vault_config()
+        deps = fake_deps(FakePlatform())
+        path = Path(cfg.state_dir, "command.lock")
+
+        def cancel() -> str:
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.read_text(), f"{os.getpid()}\n")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            vault.init(cfg, replace(deps, ask_new_passphrase=cancel), "docs")
+        inode = path.stat().st_ino
+        self.assertTrue(vault.init(cfg, deps, "docs").data["created"])
+        self.assertEqual(path.stat().st_ino, inode)
+
+    def test_migrate_refuses_if_the_temporary_mountpoint_disappears(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+
+        def lose_mount(_image: str, mountpoint: str, _passphrase: str) -> None:
+            os.rmdir(mountpoint)
+
+        with mock.patch.object(platform, "attach", side_effect=lose_mount), self.assertRaises(FinvaultError) as ctx:
+            vault.migrate(cfg, deps, "docs")
+        self.assertIn("migrate", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in platform.calls))
+        self.assertEqual(os.listdir(cfg.mnt_dir), [])
+        self.assertEqual(Path(cfg.folder("docs").path, "report.txt").read_text(), "report a")
+
+    def test_migrate_requires_a_real_mount_despite_a_matching_image_record(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+        with mock.patch.object(platform, "is_mount", return_value=False), self.assertRaises(FinvaultError) as ctx:
+            vault.migrate(cfg, deps, "docs")
+        self.assertIn("migrate", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in platform.calls))
+        self.assertEqual(Path(cfg.folder("docs").path, "report.txt").read_text(), "report a")
+        self.assertEqual(os.listdir(cfg.mnt_dir), [])
+        self.assertEqual(platform.mounts, {})
+
+    def test_migrate_refuses_a_mount_belonging_to_a_different_image(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+
+        def swapped_mounts() -> list[Attached]:
+            attached = FakePlatform.attached_images(platform)
+            if not attached:
+                return []
+            return [
+                replace(attached[0], mount_points=(self.path("elsewhere"),)),
+                replace(attached[0], image_path=cfg.image_path(cfg.folder("notes"))),
+            ]
+
+        with (
+            mock.patch.object(platform, "attached_images", side_effect=swapped_mounts),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.migrate(cfg, deps, "docs")
+        self.assertIn("migrate", ctx.exception.hint)
+        self.assertFalse(any(call[0] == "rsync" for call in platform.calls))
+        self.assertFalse(os.path.exists(cfg.folder("docs").path + ".plain"))
+        self.assertEqual(os.listdir(cfg.mnt_dir), [])
+
+    def test_lock_reports_an_image_attached_during_detach(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        notes = cfg.folder("notes")
+        image = cfg.image_path(notes)
+        platform.detach(platform.devices[os.path.realpath(image)])
+
+        def detach_then_attach_notes(device: str) -> None:
+            FakePlatform.detach(platform, device)
+            platform.attach(image, notes.path, deps.ask_passphrase())
+
+        with mock.patch.object(platform, "detach", side_effect=detach_then_attach_notes):
+            out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1, out.data)
+        self.assertEqual(out.data["not_mode_000"], ["notes"])
+        self.assertEqual(out.data["mode_000"], ["docs"])
+        self.assertEqual(Path(notes.path, "todo.md").read_text(), "- item\n")
+
+    def test_lock_rechecks_an_initially_empty_inventory(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        notes = cfg.folder("notes")
+        elsewhere = self.path("elsewhere")
+        os.mkdir(elsewhere)
+        platform.attach(cfg.image_path(notes), elsewhere, deps.ask_passphrase())
+        with mock.patch.object(platform, "attached_images", side_effect=[[], platform.attached_images()]):
+            out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1, out.data)
+        self.assertEqual(out.data["not_mode_000"], ["notes"])
+        self.assertEqual(out.data["already_locked"], ["docs"])
+
+
 class TwoVaultsTest(VaultTestBase):
     def test_two_vaults_keep_separate_state_and_passphrases(self) -> None:
         cfg_a = self.vault_config("a")
@@ -1286,7 +1471,7 @@ class CliTest(VaultTestBase):
                 self.subTest(command=command, confirm=confirm),
                 mock.patch("sys.stdin", stdin),
                 redirect_stderr(stderr),
-                mock.patch("getpass.os.open", side_effect=OSError),
+                mock.patch("getpass.os.open", side_effect=no_tty_open),
                 mock.patch("getpass.getpass", wraps=getpass.getpass, side_effect=replies),
             ):
                 with self.assertRaises(FinvaultError) as ctx:
@@ -1302,7 +1487,7 @@ class CliTest(VaultTestBase):
         with (
             mock.patch.object(cli, "load_config", return_value=cfg),
             mock.patch.object(cli, "MacPlatform", return_value=platform),
-            mock.patch("getpass.os.open", side_effect=OSError),
+            mock.patch("getpass.os.open", side_effect=no_tty_open),
             mock.patch("sys.stdin", io.StringIO("redirected input\n")),
             redirect_stdout(out),
             redirect_stderr(err),

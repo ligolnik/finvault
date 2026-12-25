@@ -1,7 +1,7 @@
 # finvault state files
 
-`src/finvault/vault.py` writes the state marker. `src/finvault/manifest.py` writes
-the checksum list and migration completion marker inside each image.
+`src/finvault/vault.py` manages the command lock and state marker.
+`src/finvault/manifest.py` writes the checksum list and migration markers inside each image.
 
 ## State folder layout
 
@@ -9,6 +9,7 @@ Each vault's config sets `state_dir`. Everything the vault owns lives there:
 
 | Path | Mode | What |
 |---|---|---|
+| `<state_dir>/command.lock` | 600 | Per-vault command lock and process ID |
 | `<state_dir>/vault.json` | 600 | State marker (below) |
 | `<state_dir>/images/<name>.sparsebundle` | 700 | One encrypted image per folder |
 | `<state_dir>/archive/plain-<YYYYMMDD-HHMMSS>.dmg` | 600 | Read-only encrypted archive of the `.plain` folders |
@@ -16,6 +17,18 @@ Each vault's config sets `state_dir`. Everything the vault owns lives there:
 
 Two vaults on one Mac use two configs with two different `state_dir`s. They
 share no images, checksum lists, archives or passphrases.
+
+## Command lock (`<state_dir>/command.lock`)
+
+`init`, `migrate`, `archive`, `unlock`, `lock`, `sweep` without `--dry-run` and
+`restore-history` hold an exclusive, non-blocking `flock` for the whole command.
+If another command holds it, the new command exits `3`. `status`, `verify` and
+`sweep --dry-run` take no lock.
+
+After acquiring the lock, the command writes its decimal process ID and a newline.
+The file stays in place. The operating system releases the lock when the command
+exits, even after a crash. An old process ID alone never blocks a command.
+Leave the file in place so all commands lock the same file.
 
 ## State marker: `<state_dir>/vault.json`
 

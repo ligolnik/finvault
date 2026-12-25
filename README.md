@@ -89,6 +89,10 @@ If a filesystem error stops a command, it exits `1`. The JSON includes `ok: fals
 `hint` and the affected `path` when known. After a failed `lock`, `sweep` or `restore-history`, some work
 may already have finished. Fix the reported problem and run `finvault status` to see what's left.
 
+Only one command at a time can change a vault. A second one exits `3` and gives the running
+command's process ID when available. Wait for it to finish and try again. You can still run
+`status`, `verify`, `sweep --dry-run` and commands on other vaults.
+
 ```console
 $ finvault status
 Vault: 2 folders
@@ -118,7 +122,14 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` vault busy, `4` check
 show as changed. That's expected after normal use. Each file checksum covers the file
 contents only. `verify` does not check resource forks or extended attributes.
 
+`lock` checks the final list of attached images, including any that appeared while it was
+closing others. If any of this vault's images are still attached, it lists them under
+`not_mode_000` and exits `1`. Run `finvault lock` again.
+
 ## Moving a folder into the vault
+
+Before copying, `migrate` checks that the temporary folder is a mountpoint and that
+`hdiutil` lists the intended image there. If either check fails, the original stays in place.
 
 1. Quit every program using the folder.
 2. `finvault init <name>`

@@ -60,6 +60,7 @@ class BusyTerminal:
 
 class Platform(Protocol):
     def attached_images(self) -> list[Attached]: ...
+    def is_mount(self, path: str) -> bool: ...
     def create_image(self, image: str, size_mb: int, volname: str, passphrase: str) -> None: ...
     def attach(self, image: str, mountpoint: str, passphrase: str, *, readonly: bool = False) -> None: ...
     def detach(self, device: str) -> None: ...
@@ -282,6 +283,9 @@ class MacPlatform:
         proc = self._run(["hdiutil", "info", "-plist"])
         self._check(proc, "hdiutil info", "check that disk images work on this Mac")
         return parse_hdiutil_info(self._plist(proc.stdout))
+
+    def is_mount(self, path: str) -> bool:
+        return os.path.ismount(path)
 
     def create_image(self, image: str, size_mb: int, volname: str, passphrase: str) -> None:
         argv = [

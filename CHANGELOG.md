@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.21 — 2026-12-25
+
+### Fixed
+
+Findings 8, 9, 13, 14, 15 and 22 from the Codex review of 0.1.15. Each has a regression test that fails on the old code.
+
+- An unreadable sweep archive history, paste cache or `history.jsonl` was read as empty, so `lock` could close with a paste left by an interrupted sweep still outside. Any read failure other than "doesn't exist yet" is now a `problem`: `lock` refuses before closing anything, and `status` lists it ("can't read … Fix its permissions, then lock again"). `restore-history` reports pastes it couldn't restore and exits 1.
+- A history append that failed partway left a fragment that glued the next prompt onto a broken line, which the sweep skipped. A short append is now cut back, and a damaged line that mentions a vault folder's path is a `problem`, before and after closing.
+- A symlinked paste was "moved" as a link while its text stayed outside; it's now refused before history is rewritten, naming the link.
+- `restore-history` could trim a file through a symlinked archive folder; it now checks the whole archive path first.
+- Scratch cleanup deleted any matching entry, files included, and followed a symlinked `scratch_root`. It now deletes only real directories, warns about other matches and refuses a linked root.
+- The README lists three deferred limits: the sweep keeps only file contents, mode and times of backups and pastes (no resource forks or extended attributes); a paste that becomes shared in the split second of the history rewrite is moved into the vault, and two vaults can't each restore one shared paste; images are sized at `init`.
 ## 0.1.20 — 2026-12-25
 
 ### Fixed

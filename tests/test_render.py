@@ -154,6 +154,12 @@ class RenderTest(unittest.TestCase):
             ],
         )
 
+    def test_lock_lists_damaged_history_problems_after_close(self) -> None:
+        issue = "history.jsonl has a damaged line that mentions the vault (line 3). Repair that line, then lock again"
+        for field in ("written_while_locking", "traces_outside"):
+            out = text({"ok": False, "command": "lock", field: {"problems": [issue]}})
+            self.assertIn(f"  - {issue}", out.splitlines())
+
     def test_lock_when_already_locked(self) -> None:
         out = text({"ok": True, "command": "lock", "locked": [], "already_locked": ["docs"], "sweep": None})
         self.assertEqual(out, "Already locked: docs\n")

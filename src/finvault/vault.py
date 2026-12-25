@@ -914,9 +914,14 @@ def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan
     vault_root = cfg.folder(cfg.sweep.archive_folder).path
     total: dict[str, object] | None = None
     projects: set[str] = set()
+    warned: set[str] = set()
     for attempt in range(1, SWEEP_ATTEMPTS + 2):
         try:
             plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive_dir)
+            for warning in plan.warnings:
+                if warning not in warned:
+                    deps.warn(warning)
+                    warned.add(warning)
             if not plan.is_complete():
                 raise FinvaultError(
                     "the sweep can't check everything it must move; nothing was closed",
@@ -1061,7 +1066,9 @@ def status(cfg: Config, deps: Deps) -> Outcome:
     if cfg.sweep is not None:
         history_holders = _busy_report(_history_holders(cfg, deps))
         try:
-            pending = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), cfg.sweep_archive_dir()).counts()
+            plan = _preview_sweep(cfg, att)
+            pending = plan.counts()
+            warnings.extend(plan.warnings)
         except ConcurrentChangeError:
             pending = {"error": "history changed while reading; run status again"}
         if not att and pending.get("history_lines"):
@@ -1109,13 +1116,23 @@ def _require_sweep(cfg: Config) -> None:
         raise FinvaultError(f"{cfg.config_path} has no [sweep] section", "add one (see config.example.toml)")
 
 
+def _preview_sweep(cfg: Config, att: dict[str, Attached]) -> sw.SweepPlan:
+    """A closed archive is intentionally inaccessible. Only check its index when unlocked."""
+    assert cfg.sweep is not None
+    folder = cfg.folder(cfg.sweep.archive_folder)
+    archive = cfg.sweep_archive_dir() if is_unlocked_at_path(folder, att.get(folder.name)) else None
+    return sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive)
+
+
 def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:
     with nullcontext() if dry_run else _command_lock(cfg):
         check_state(cfg)
         _require_sweep(cfg)
         assert cfg.sweep is not None
         if dry_run:
-            plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), cfg.sweep_archive_dir())
+            plan = _preview_sweep(cfg, attached_by_folder(cfg, deps))
+            for warning in plan.warnings:
+                deps.warn(warning)
             return Outcome({"dry_run": True, **plan.counts()})
         _require_archive_unlocked(cfg, attached_by_folder(cfg, deps))
         report, _plan = _run_sweep(cfg, deps)
@@ -1131,4 +1148,4 @@ def restore_history(cfg: Config, deps: Deps) -> Outcome:
     archive_dir = cfg.sweep_archive_dir()
     assert archive_dir is not None
     _require_history_released(cfg, deps)
-    return Outcome(sw.restore_history(cfg.sweep, archive_dir))
+    return Outcome(sw.restore_history(cfg.sweep, archive_dir, cfg.folder(cfg.sweep.archive_folder).path))

@@ -118,6 +118,9 @@ def _traces(traces: dict[str, object], view: _View) -> Lines:
     """One line per kind of trace: a count, or the names it lists."""
     out: Lines = []
     for key, value in sorted(traces.items()):
+        if key == "problems":
+            out += [f"  - {problem}" for problem in _strs(value)]
+            continue
         label = TRACE_NAMES.get(key, key)
         items = as_list(value)
         if items is None:

@@ -385,6 +385,29 @@ class MigrationSafetyTest(VaultTestBase):
         self.assert_retry_succeeds()
         self.assertFalse((self.docs / ".finvault/copy-in-progress").exists())
 
+    def test_unlock_never_leaves_an_unfinished_copy_live_and_disposable(self) -> None:
+        with (
+            mock.patch.object(vault, "_require_idle", side_effect=[None, FinvaultError("busy", "close it", EXIT_BUSY)]),
+            self.assertRaises(FinvaultError),
+        ):
+            self.migrate()
+        self.assertTrue((self.content / ".finvault/copy-in-progress").exists())
+        aside = self.docs.with_name("Docs-aside")
+        self.docs.rename(aside)
+        out = vault.unlock(self.cfg, self.deps)
+        self.assertNotIn("docs", out.data["unlocked"])  # type: ignore[operator]
+        self.assertIn("unfinished migrate copy", str(out.data["failed"]))
+        self.assertFalse((self.content / ".finvault/copy-in-progress").exists())
+        self.assertNotIn("docs", vault.attached_by_folder(self.cfg, self.deps))
+        aside.rename(self.docs.with_name("Docs-restored"))
+        self.docs.rmdir()
+        self.docs.with_name("Docs-restored").rename(self.docs)
+        (self.content / "edit-only-in-image").write_text("keep me")
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("rename it aside", ctx.exception.hint)
+        self.assertEqual((self.content / "edit-only-in-image").read_text(), "keep me")
+
     def test_files_in_an_image_without_the_unfinished_mark_are_refused(self) -> None:
         (self.content / "unknown").write_text("not ours to delete")
         self.platform.calls.clear()

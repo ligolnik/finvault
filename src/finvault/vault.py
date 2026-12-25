@@ -557,6 +557,35 @@ def _relock_closed(path: str, warn: Callable[[str], None]) -> None:
         warn(f"couldn't set {path} back to mode 000 ({exc.strerror or exc}); run finvault lock")
 
 
+def _is_unfinished_copy(path: str) -> bool:
+    try:
+        return mf.copy_in_progress(path)
+    except FinvaultError:
+        return False  # a broken metadata folder is never treated as disposable
+
+
+def _close_unfinished_copy(cfg: Config, deps: Deps, folder: Folder) -> str:
+    """An image still marked as a disposable migrate copy must never be live with the mark.
+
+    Clear the mark first (the image is protected from then on, since it was
+    open at its real path), then close it again and say how to start over.
+    """
+    hint = (
+        f"the image holds an unfinished migrate copy and is now kept as is; "
+        f"rename it aside and run finvault init {folder.name}, then finvault migrate {folder.name}"
+    )
+    try:
+        mf.clear_copy_in_progress(folder.path)
+    except OSError as exc:
+        hint += f" (could not clear its unfinished mark: {exc.strerror or exc}; don't run migrate on it)"
+    try:
+        _detach_image(cfg, deps, cfg.image_path(folder))
+    except FinvaultError as exc:
+        return f"{hint}; closing it failed ({exc.message}), run finvault lock"
+    _relock_closed(folder.path, deps.warn)
+    return hint
+
+
 def unlock(cfg: Config, deps: Deps) -> Outcome:
     check_state(cfg)
     att = attached_by_folder(cfg, deps)
@@ -613,6 +642,9 @@ def unlock(cfg: Config, deps: Deps) -> Outcome:
             if not is_unlocked_at_path(f, now_att.get(name)):
                 unlocked.remove(name)
                 failed.append({"name": name, "reason": "hdiutil reported success but the image is not at its path"})
+            elif _is_unfinished_copy(f.path):
+                unlocked.remove(name)
+                failed.append({"name": name, "reason": _close_unfinished_copy(cfg, deps, f)})
             elif not os.path.exists(mf.manifest_path(f.path)):
                 deps.warn(f"{name}: no checksum list inside the image; was it filled by finvault migrate?")
     data: dict[str, object] = {"unlocked": unlocked, "already_unlocked": already, "skipped": skipped, "failed": failed}

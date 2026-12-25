@@ -109,8 +109,8 @@ Waiting to be swept: 3 history lines, 1 paste file
 | `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
 | `finvault archive` | Build a read-only, encrypted, compressed image in `<state_dir>/archive/` from the folders found at each configured `<path>.plain`, check the image, recheck the originals and list them in `next`. |
 | `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Set each mountpoint from 000 to 700 and check that it is empty immediately before attaching its image. |
-| `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image, and set each mountpoint to mode 000. Exits `1` if vault traces were written while the images closed: history lines, pastes, backups for the vault's sessions, matching scratch folders or leftover temp files (`written_while_locking`), or a folder it could no longer read to check (`unreadable`). Unlock and lock again. On a vault that is already closed it still checks the shared files and reports what is outside under `traces_outside`. Unlock, then lock to sweep them; if the sweep's archive folder has no image yet, `init` and `migrate` it first. Also exits `1`, listing it under `not_mode_000`, when any closed folder is not mode 000; run `lock` again. |
-| `finvault status` | Which images are unlocked, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
+| `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image including temporary migration and archive mounts, and set each closed folder to mode 000. See [When lock needs another step](#when-lock-needs-another-step). |
+| `finvault status` | Which images are unlocked, any temporary images still mounted, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
 | `finvault verify` | Check each unlocked image against the checksum list saved inside it at migration. |
 | `finvault sweep [--dry-run]` | Run the sweep by itself (needs the sweep archive folder unlocked unless `--dry-run`). |
 | `finvault restore-history` | Merge the swept history lines back into `history.jsonl` in timestamp order, and copy back missing paste files. A paste already there with different content is left alone and listed under `paste_files_differing`. |
@@ -122,9 +122,28 @@ Exit codes: `0` success, `1` failure, `2` usage error, `3` vault busy, `4` check
 show as changed. That's expected after normal use. Each file checksum covers the file
 contents only. `verify` does not check resource forks or extended attributes.
 
+### When lock needs another step
+
 `lock` checks the final list of attached images, including any that appeared while it was
-closing others. If any of this vault's images are still attached, it lists them under
-`not_mode_000` and exits `1`. Run `finvault lock` again.
+closing others. It exits `1` if any check fails, except when busy images are the only problem.
+
+- If images stay busy after retries, they remain open. Wait a minute and run `finvault lock` again.
+  Busy images alone give exit `3`. If another check also fails, lock exits `1`.
+- `not_in_vault` lists configured paths without an image or with files still outside a closed image.
+  Follow each entry's `next` step to finish migration. Missing source paths are skipped.
+- `not_mode_000` lists configured images still attached and closed folders that could not be
+  set to mode 000. Check their paths and run `finvault lock` again.
+- `mnt_leftovers` lists unexpected entries under `<state_dir>/mnt/`, even empty directories left
+  after a temporary image closes. Inspect them and move them somewhere safe before retrying.
+  Lock never deletes these entries.
+- `written_while_locking` lists history lines, pastes, edit backups, scratch folders or temp files
+  found after the images closed, and any paths that couldn't be checked (`unreadable`). A new backup
+  folder also counts if its session can't be traced to a different project. Close the writer, unlock
+  and lock again. Check any unidentified backups by hand before moving them.
+- On an already closed vault, `traces_outside` reports outstanding traces. Lock remembers names and
+  paths in [pending-sweep.json](docs/state.md) so it can check them even with the archive closed.
+  If a project alias disappeared during lock, restore it so the sweep can verify the project again.
+  Unlock, then lock to sweep the traces. If the archive folder still needs migration, follow the hint first.
 
 ## Moving a folder into the vault
 
@@ -203,7 +222,8 @@ It also refuses to close anything while the sweep can't check everything it must
 `file-history`, `paste-cache` or scratch folder it can't read, a `file-history` session that is a symlink,
 a `history.jsonl`, paste or backup with a second hard link, or a temp file a killed history rewrite or
 paste restore left behind (`.history.jsonl.*.tmp`, `paste-cache/.finvault-*.tmp`). The reasons are listed under `problems`; fix them, or
-use `lock --skip-sweep` to close without sweeping.
+use `lock --skip-sweep` to close without sweeping. After skipping, run `finvault unlock` and then
+`finvault lock`. An ordinary lock with the images still closed reports the skipped sweep as `unverified`.
 An unreadable archive history can hide pastes left by an interrupted sweep. It blocks the sweep,
 as does a symlink in place of a paste to be moved. If a damaged history line mentions a vault path,
 `lock` reports its line number under `problems`. Repair the line and lock again.

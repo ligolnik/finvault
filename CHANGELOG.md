@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.23 — 2026-12-25
+
+### Fixed
+
+Findings 1, 2, 3, 6, 7, 26 and 29 from the Codex review of 0.1.15. Each has a regression test that fails on the old code.
+
+- `lock` and `status` ignored the vault's own images left open under the temporary mount folder (an interrupted migration, a busy sweep archive), so `lock` could report success with one still attached. Both now include them; `lock` closes them and checks the final list of attached images, including any that opened while it was closing. Images from another vault are left alone.
+- A folder named in the config but not yet migrated, or initialized and still holding its files, was reported as locked. `lock` now lists it under `not_in_vault` with its path and the next step (`init`, `migrate` or `unlock`) and exits 1; a mode-000 folder with entries is not taken as locked, and a source it can't inspect fails closed.
+- Entries left under the temporary mount folder by an interrupted run were ignored. They are listed under `mnt_leftovers`, never deleted, and keep `lock` from reporting a clean close.
+- Pastes, backups and unreadable paths found after closing were forgotten by the next `lock`, which then reported clean. They are now saved in `pending-sweep.json` (names and paths only, mode 600) until an unlocked sweep clears them; after `--skip-sweep` the next lock asks for an unlock first. See docs/state.md.
+- A session that started while the images were closing could leave edit backups outside. `lock` now compares the backups before and after, reports new ones under `written_while_locking`, and leaves any whose owner it can't tell in place.
+- A detach that stayed busy after every retry exited 1. Busy-only failures now exit 3 and the text leads with the images still open; any other failure still exits 1.
+
 ## 0.1.22 — 2026-12-25
 
 ### Fixed

@@ -235,11 +235,23 @@ def _mentions_vault(line: bytes, names: tuple[bytes, ...], matches: Callable[[st
 
 
 def _inspect_history(
-    lines: list[bytes], paths: SweepPaths, vault_paths: tuple[str, ...] = ()
+    lines: list[bytes],
+    paths: SweepPaths,
+    vault_paths: tuple[str, ...] = (),
+    *,
+    matched_projects: set[str] | None = None,
 ) -> tuple[list[bytes], list[bytes], list[str]]:
     """Keep damaged records intact, but flag any that could hide a vault entry."""
+
     # Resolve each distinct project only once per read, including unrelated projects.
-    matches = cache(paths.matches)
+    @cache
+    def matches(project: str) -> bool:
+        if not paths.matches(project):
+            return False
+        if matched_projects is not None:
+            matched_projects.add(project)
+        return True
+
     names = tuple(os.fsencode(name) for name in (*vault_paths, *(root.real for root in paths.roots)))
     kept: list[bytes] = []
     vaulted: list[bytes] = []
@@ -275,6 +287,7 @@ class SweepPlan:
     unreadable_projects: list[str] = field(default_factory=list[str])
     problems: list[str] = field(default_factory=list[str])
     warnings: list[str] = field(default_factory=list[str])
+    project_folders: dict[str, str] = field(default_factory=dict[str, str])
     session_ids: set[str] = field(default_factory=set[str])
     paste_hashes: set[str] = field(default_factory=set[str])
 
@@ -380,30 +393,21 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
                 plan.pastes.append(h)
                 plan.problems.extend(_hard_link_problems(paste))
 
-    session_ids: set[str] = set()
     try:
         projects = SweepRoot.capture(settings.projects_dir)
         for root, identity in zip(vault_paths, paths.roots, strict=True):
             if under_sweep_roots(settings.projects_dir, (identity,)):
-                # The whole projects folder is in the vault: every session there is a vault session.
-                session_ids |= _all_project_sessions(settings.projects_dir, plan)
-                continue
-            if not under_sweep_roots(root, (projects,)):
-                continue
-            names = _list(root)
-            if names is None:
-                plan.unreadable_projects.append(root)
-                plan.problems.append(f"can't read {root}, so its sessions' file-history can't be found")
-                continue
-            session_ids |= session_ids_from_names(names)
+                plan.project_folders[root] = settings.projects_dir
+            elif under_sweep_roots(root, (projects,)):
+                plan.project_folders[root] = root
     except FinvaultError as exc:
         # A failed identity lookup must not hide earlier failures to read shared files.
         plan.problems.append(str(exc))
-    plan.session_ids = session_ids
+    collect_project_sessions(settings, vault_paths, plan)
     fh_names = _list(settings.file_history)
     if fh_names is None:
         plan.problems.append(f"can't read {settings.file_history}")
-    for name in file_history_to_move(fh_names or [], session_ids):
+    for name in file_history_to_move(fh_names or [], plan.session_ids):
         entry = os.path.join(settings.file_history, name)
         mode = os.lstat(entry).st_mode
         if stat.S_ISLNK(mode):
@@ -422,6 +426,25 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
     except FinvaultError as exc:
         plan.problems.append(str(exc))
     return plan
+
+
+def collect_project_sessions(settings: SweepSettings, vault_paths: tuple[str, ...], plan: SweepPlan) -> None:
+    """Accumulate sessions while the project folders are still mounted."""
+    # Use the membership established by identity while all roots were open.
+    # Some earlier images may already be closed during a pre-detach refresh.
+    for root in vault_paths:
+        project = plan.project_folders.get(root)
+        if project is None:
+            continue
+        if project == settings.projects_dir:
+            plan.session_ids |= _all_project_sessions(project, plan)
+            continue
+        names = _list(project)
+        if names is None:
+            plan.unreadable_projects.append(root)
+            plan.problems.append(f"can't read {root}, so its sessions' file-history can't be found")
+            continue
+        plan.session_ids |= session_ids_from_names(names)
 
 
 def _all_project_sessions(projects_dir: str, plan: SweepPlan) -> set[str]:
@@ -490,18 +513,46 @@ def vaulted_history_lines(settings: SweepSettings, vault_paths: tuple[str, ...])
     return len(split_history(read_lines(settings.history), vault_paths)[1])
 
 
+def backup_names(settings: SweepSettings) -> set[str]:
+    """Snapshot before lock starts. If unreadable, no name is known to predate the lock."""
+    return set(_list(settings.file_history) or [])
+
+
+def _other_project_sessions(settings: SweepSettings, roots: tuple[SweepRoot, ...], candidates: set[str]) -> set[str]:
+    """Only a real transcript in a non-vault project can clear a new, unknown backup."""
+    projects = os.path.realpath(settings.projects_dir)
+    if not candidates or under_sweep_roots(projects, roots):
+        return set()
+    found: set[str] = set()
+    for name in _list(projects) or []:
+        path = os.path.join(projects, name)
+        if os.path.islink(path) or not os.path.isdir(path) or under_sweep_roots(path, roots):
+            continue
+        for sid in candidates - found:
+            transcript = os.path.join(path, f"{sid}.jsonl")
+            if not os.path.islink(transcript) and os.path.isfile(transcript):
+                found.add(sid)
+        if found == candidates:
+            break
+    return found
+
+
 def traces_left(
     settings: SweepSettings,
     vault_paths: tuple[str, ...],
     session_ids: set[str],
     known_pastes: set[str],
     before_close: SweepPaths | None = None,
+    *,
+    initial_backups: set[str] | None = None,
+    pending_projects: set[str] | None = None,
 ) -> dict[str, object]:
     """What belongs in the vault but sits outside it now, for a check after the images close.
 
     The last plan supplies session ids, paste hashes and the identities seen
     while the images were open. Check both the old and current roots for late
     history lines, but only current mountpoints can explain unreadable folders.
+    Retain aliases needed to recognize outstanding lines on a closed retry.
     """
     out: dict[str, object] = {}
     paths = SweepPaths.capture(vault_paths)
@@ -509,13 +560,19 @@ def traces_left(
     if before_close is not None:
         paths.roots += before_close.roots
         paths.projects.update(before_close.projects)
+    if pending_projects is not None:
+        paths.projects.update(pending_projects)
     unreadable: list[str] = []
     try:
         lines = read_lines(settings.history)
     except OSError:
         unreadable.append(settings.history)
         lines = []
-    kept, vaulted, problems = _inspect_history(lines, paths, vault_paths)
+    # A damaged line can still identify a project even though it stays in kept.
+    matched: set[str] = set()
+    kept, vaulted, problems = _inspect_history(lines, paths, vault_paths, matched_projects=matched)
+    if pending_projects is not None:
+        pending_projects.update(project for project in matched if not under_sweep_roots(project, current))
     if problems:
         out["problems"] = problems
     if vaulted:
@@ -535,9 +592,15 @@ def traces_left(
     fh_names = _list(settings.file_history)
     if fh_names is None:
         unreadable.append(settings.file_history)
-    backups = file_history_to_move(fh_names or [], session_ids)
+    backups = set(fh_names or []) & session_ids
+    if initial_backups is not None:
+        # Even the last project listing can race a writer inside detach. Do
+        # not move an unidentified backup, but don't certify it as safe either.
+        new = set(fh_names or []) - initial_backups - session_ids
+        candidates = {sid for sid in new if not os.path.isfile(os.path.join(settings.file_history, sid))}
+        backups |= candidates - _other_project_sessions(settings, paths.roots, candidates)
     if backups:
-        out["file_history_folders"] = backups
+        out["file_history_folders"] = sorted(backups)
     try:
         scratch = _scratch_folders(settings)
     except FinvaultError:
@@ -1021,7 +1084,7 @@ def apply_sweep(
     if not plan.is_complete():
         raise FinvaultError(
             "the sweep can't check everything it must move: " + "; ".join(plan.problems),
-            "fix each problem listed (or use lock --skip-sweep to close without sweeping), then run it again",
+            "fix each problem listed, or use lock --skip-sweep, then unlock, then lock to sweep",
             details={"problems": list(plan.problems)},
         )
     if progress is None:

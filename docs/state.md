@@ -1,6 +1,6 @@
 # finvault state files
 
-`src/finvault/vault.py` manages the command lock and state marker.
+`src/finvault/vault.py` manages the command lock, state marker and pending sweep file.
 `src/finvault/manifest.py` writes the checksum list and migration markers inside each image.
 
 ## State folder layout
@@ -11,6 +11,7 @@ Each vault's config sets `state_dir`. Everything the vault owns lives there:
 |---|---|---|
 | `<state_dir>/command.lock` | 600 | Per-vault command lock and process ID |
 | `<state_dir>/vault.json` | 600 | State marker (below) |
+| `<state_dir>/pending-sweep.json` | 600 | Names and paths awaiting sweep verification |
 | `<state_dir>/images/<name>.sparsebundle` | 700 | One encrypted image per folder |
 | `<state_dir>/archive/plain-<YYYYMMDD-HHMMSS>.dmg` | 600 | Read-only encrypted archive of the `.plain` folders |
 | `<state_dir>/mnt/` | 700 | Temporary mountpoints during `migrate` and `archive` |
@@ -39,11 +40,46 @@ same folder is refused.
 {"schema_version": 1, "config_path": "/Users/example/.finvault/config.toml"}
 ```
 
-- Writer: `init`, `migrate`, `archive` (created once, never rewritten).
+- `init`, `migrate`, `archive` or a `lock` that must save pending traces creates the marker once.
 - Readers: every command. A different `config_path` stops the command. A
   missing marker means "not claimed yet". An unknown `schema_version` stops the
   command with "update finvault".
 - If you move the config file, edit `config_path` by hand.
+
+## Pending sweep (`<state_dir>/pending-sweep.json`)
+
+`lock` records outstanding traces here because the history archive and project
+transcripts that identify them become unreadable when the images close. The
+file is outside the encrypted images. It contains only a schema version and
+lists of names or paths, never prompts, paste contents or backup contents.
+
+```json
+{
+  "schema_version": 1,
+  "paste_files": ["abc"],
+  "file_history_folders": ["session-a"],
+  "history": ["/elsewhere/history.jsonl"],
+  "scratch_folders": ["/elsewhere/scratch/docs"],
+  "leftover_temps": ["/elsewhere/.history.jsonl.abc.tmp"]
+}
+```
+
+- Each list is optional. `paste_files` holds hashes without the `.txt` suffix.
+  `file_history_folders` holds session IDs, including new backups whose project
+  could not be established. The other lists hold absolute paths. `projects`
+  remembers aliases needed to recognize outstanding history lines after a
+  mount or symlink disappeared. Only the verification check uses saved aliases.
+  A sweep verifies current project membership before moving any lines. `unreadable`
+  records failed checks. `unverified` records a skipped sweep or a check that
+  needs the images unlocked.
+- `lock` replaces the file atomically. A closed retry checks the shared files
+  against the saved names and keeps the list, even if a trace disappears.
+  `--skip-sweep` preserves pending entries and marks a skipped sweep when
+  closing open folders. Only a successful lock that swept while unlocked and
+  passed the checks after closing removes the file.
+- A missing file means there is no saved list. An unreadable file, malformed
+  list or unknown schema stops lock. Check the file or update finvault, then
+  unlock and lock again.
 
 ## Checksum list: `<volume>/.finvault/manifest.json`
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.20 — 2026-12-25
+
+### Fixed
+
+Finding 5 from the Codex review of 0.1.15. Each case has a regression test that fails on the old code.
+
+- The sweep compared history `project` paths with the vault folders as text, so a line recorded under another spelling of the same folder (different capitalization on a case-insensitive volume, the other Unicode form of an accented name, or a symlink) wasn't swept, and `lock` exited 0 with the prompt and its paste readable outside. Paths are now matched by what they point to on disk: symlinks resolved, case ignored when the volume ignores case, Unicode forms treated as equal, and folders that no longer exist compared from their nearest existing parent.
+- With `~/.claude` (or its projects folder) reached through a symlink, a vault session's edit backups weren't found. Session discovery now uses the same matching.
+- The after-close check uses the identities captured before closing, so an alias that disappears as the images close still counts as the vault.
 ## 0.1.19 — 2026-12-25
 
 ### Fixed

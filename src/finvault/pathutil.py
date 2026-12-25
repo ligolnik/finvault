@@ -1,10 +1,14 @@
-"""Small pure helpers for comparing and writing paths."""
+"""Small helpers for comparing and writing paths."""
 
 from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
 
 from finvault.errors import FinvaultError
 
@@ -19,8 +23,97 @@ def is_under(path: str, root: str) -> bool:
     return path.startswith(prefix)
 
 
-def is_under_any(path: str, roots: tuple[str, ...] | list[str]) -> bool:
-    return any(is_under(path, r) for r in roots)
+def _sweep_realpath(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except (ValueError, OSError) as exc:
+        raise FinvaultError(
+            f"can't resolve a sweep path: {exc}",
+            "check the folder paths in the config and the project paths in history.jsonl, then try again",
+        ) from None
+
+
+def _file_id(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise FinvaultError(
+            f"can't check the identity of {path}: {exc.strerror}",
+            "check permissions and symlinks along the path, then run the command again",
+        ) from None
+    return st.st_dev, st.st_ino
+
+
+def _ignores_case(folder: Path) -> bool:
+    # Darwin's _PC_CASE_SENSITIVE is 11, omitted from CPython's pathconf_names.
+    # Ask the volume that contains the missing name, without writing a probe.
+    if sys.platform != "darwin" and "PC_CASE_SENSITIVE" not in os.pathconf_names:
+        return False
+    try:
+        sensitive = os.pathconf(folder, os.pathconf_names.get("PC_CASE_SENSITIVE", 11))
+    except OSError:
+        sensitive = -1
+    if sensitive == -1:
+        raise FinvaultError(
+            f"can't tell whether {folder} is on a case-sensitive volume",
+            "check the volume is mounted and accessible, then run the command again",
+        )
+    return sensitive == 0
+
+
+@dataclass(frozen=True)
+class SweepRoot:
+    """A resolved name and the identity of its deepest existing ancestor."""
+
+    real: str
+    anchor: tuple[int, int]
+    missing: str
+    ignore_case: bool
+
+    @classmethod
+    def capture(cls, path: str) -> SweepRoot:
+        real = _sweep_realpath(path)
+        folder = Path(real)
+        while (anchor := _file_id(folder)) is None:
+            folder = folder.parent
+        missing = unicodedata.normalize("NFC", real[len(str(folder)) :])
+        ignore_case = bool(missing) and _ignores_case(folder)
+        if ignore_case:
+            missing = missing.casefold()
+        return cls(unicodedata.normalize("NFC", real), anchor, missing, ignore_case)
+
+
+def under_sweep_roots(path: str, roots: tuple[SweepRoot, ...]) -> bool:
+    """Match resolved ancestors by device and inode, even across alternate spellings.
+
+    Keep the resolved text too. A mounted image and its closed mountpoint have
+    different identities, and deleted components have no identity at all.
+    """
+    if not roots or not os.path.isabs(path):
+        return False
+    real = _sweep_realpath(path)
+    normalized = unicodedata.normalize("NFC", real)
+    if any(is_under(normalized, root.real) for root in roots):
+        return True
+    # Stop at a matching mountpoint before trying to stat its mode-000 children.
+    candidate = Path(real)
+    for folder in (*reversed(candidate.parents), candidate):
+        identity = _file_id(folder)
+        if identity is None:
+            break
+        for root in roots:
+            if identity != root.anchor:
+                continue
+            if not root.missing:
+                return True
+            tail = unicodedata.normalize("NFC", real[len(str(folder)) :])
+            if root.ignore_case:
+                tail = tail.casefold()
+            if is_under(tail, root.missing):
+                return True
+    return False
 
 
 def path_variants(path: str) -> tuple[str, ...]:

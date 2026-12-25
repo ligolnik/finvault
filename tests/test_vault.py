@@ -873,7 +873,12 @@ class LockUnlockTest(VaultTestBase):
     def test_a_history_holder_does_not_block_a_sweep_that_leaves_history_alone(self) -> None:
         cfg, platform, deps = self.setup_vault()
         assert cfg.sweep is not None
-        entry: dict[str, object] = {"display": "x", "pastedContents": {}, "timestamp": 1, "project": "/unrelated"}
+        entry: dict[str, object] = {
+            "display": "x",
+            "pastedContents": {},
+            "timestamp": 1,
+            "project": self.path("unrelated"),
+        }
         self.write("claude/history.jsonl", json.dumps(entry) + "\n")
         scratch = self.path("scratch", "-x-work-a-Docs")
         os.makedirs(scratch)

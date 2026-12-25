@@ -37,19 +37,6 @@ class PureSweepTest(unittest.TestCase):
         self.assertEqual(sw.split_lines(b"a\n"), [b"a\n"])
         self.assertEqual(sw.split_lines(b""), [])
 
-    def test_vaulted_means_equal_or_under_a_vault_path(self) -> None:
-        roots = VAULT[:1]
-        self.assertTrue(sw.is_vaulted_line(line("/Users/example/Example/Docs", 1), roots))
-        self.assertTrue(sw.is_vaulted_line(line("/Users/example/Example/Docs/sub", 1), roots))
-        self.assertFalse(sw.is_vaulted_line(line("/Users/example/Example/Docs2", 1), roots))
-        self.assertFalse(sw.is_vaulted_line(line("/Users/example/Example", 1), roots))
-
-    def test_unparseable_and_projectless_lines_are_kept(self) -> None:
-        lines = [b"not json\n", b"\n", b'{"display": "x"}\n', b"[1,2]\n", line(VAULT[0], 5)]
-        kept, vaulted = sw.split_history(lines, VAULT)
-        self.assertEqual(kept, lines[:4])
-        self.assertEqual(vaulted, lines[4:])
-
     def test_pastes_moved_only_when_referenced_by_vaulted_lines_alone(self) -> None:
         shared = {"1": {"id": 1, "type": "text", "contentHash": "aaa111"}}
         only_vault = {"1": {"id": 1, "type": "text", "contentHash": "bbb222"}}
@@ -91,6 +78,20 @@ class PureSweepTest(unittest.TestCase):
 
 
 class SweepFilesTest(TempDirTest):
+    def test_vaulted_means_equal_or_under_a_vault_path(self) -> None:
+        docs = self.path("Example", "Docs")
+        self.assertTrue(sw.is_vaulted_line(line(docs, 1), (docs,)))
+        self.assertTrue(sw.is_vaulted_line(line(docs + "/sub", 1), (docs,)))
+        self.assertFalse(sw.is_vaulted_line(line(docs + "2", 1), (docs,)))
+        self.assertFalse(sw.is_vaulted_line(line(self.path("Example"), 1), (docs,)))
+
+    def test_unparseable_and_projectless_lines_are_kept(self) -> None:
+        docs = self.path("Docs")
+        lines = [b"not json\n", b"\n", b'{"display": "x"}\n', b"[1,2]\n", line(docs, 5)]
+        kept, vaulted = sw.split_history(lines, (docs,))
+        self.assertEqual(kept, lines[:4])
+        self.assertEqual(vaulted, lines[4:])
+
     def settings(self) -> SweepSettings:
         claude = self.path("claude")
         return SweepSettings(
@@ -110,11 +111,11 @@ class SweepFilesTest(TempDirTest):
         proj = os.path.join(s.projects_dir, "-x-Example-Docs")
         os.makedirs(docs)
         lines = [
-            line("/elsewhere", 100, "keep me", {"1": {"id": 1, "type": "text", "contentHash": "keep01"}}),
+            line(self.path("elsewhere"), 100, "keep me", {"1": {"id": 1, "type": "text", "contentHash": "keep01"}}),
             line(docs, 200, "secret", {"1": {"id": 1, "type": "text", "contentHash": "vault01"}}, sid="sess-a"),
             line(docs + "/sub", 300, "secret 2", sid="sess-a"),
             b"not json\n",
-            line("/elsewhere", 400, "keep 2"),
+            line(self.path("elsewhere"), 400, "keep 2"),
         ]
         self.write("claude/history.jsonl", b"".join(lines), 0o600)
         self.write("claude/paste-cache/keep01.txt", "kept paste")
@@ -175,10 +176,12 @@ class SweepFilesTest(TempDirTest):
         archive = os.path.join(roots[0], ".finvault-sweep")
         plan = sw.plan_sweep(s, roots)
         with open(s.history, "ab") as fh:
-            fh.write(line("/elsewhere", 999, "written meanwhile"))
+            fh.write(line(self.path("elsewhere"), 999, "written meanwhile"))
         with self.assertRaises(ConcurrentChangeError):
             sw.apply_sweep(plan, s, archive, roots[0], roots)
-        self.assertEqual(Path(s.history).read_bytes(), b"".join(lines) + line("/elsewhere", 999, "written meanwhile"))
+        self.assertEqual(
+            Path(s.history).read_bytes(), b"".join(lines) + line(self.path("elsewhere"), 999, "written meanwhile")
+        )
         self.assertFalse(os.path.exists(os.path.join(archive, "history.jsonl")))
         self.assertTrue(os.path.exists(os.path.join(s.paste_cache, "vault01.txt")))
         self.assertTrue(os.path.exists(os.path.join(s.file_history, "sess-a")))
@@ -270,7 +273,7 @@ class SweepFilesTest(TempDirTest):
     def test_late_lines_are_saved_when_the_folder_sync_fails(self) -> None:
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
-        late = line("/elsewhere", 999, "late")
+        late = line(self.path("elsewhere"), 999, "late")
         real_replace = os.replace
 
         def race_then_replace(src: str, dst: str) -> None:
@@ -301,7 +304,7 @@ class SweepFilesTest(TempDirTest):
     def test_line_appended_while_the_archive_is_written_is_not_lost(self) -> None:
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
-        late = line("/elsewhere", 999, "written meanwhile")
+        late = line(self.path("elsewhere"), 999, "written meanwhile")
         real_append = sw.append_fsync
 
         def append_then_race(path: str, data: bytes, mode: int = 0o600) -> None:
@@ -324,7 +327,7 @@ class SweepFilesTest(TempDirTest):
     def test_lines_appended_to_the_old_file_during_the_rename_are_recovered(self) -> None:
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
-        late_kept = line("/elsewhere", 998, "other project")
+        late_kept = line(self.path("elsewhere"), 998, "other project")
         late_vaulted = line(roots[0], 999, "vault, written meanwhile")
         real_replace = os.replace
 
@@ -443,7 +446,7 @@ class SweepFilesTest(TempDirTest):
     def test_late_vaulted_line_reaches_the_archive_when_history_is_full(self) -> None:
         s, roots, _lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
-        late_kept = line("/elsewhere", 998, "late, other project")
+        late_kept = line(self.path("elsewhere"), 998, "late, other project")
         late_vaulted = line(roots[0], 999, "late, vault")
         real_replace, real_append = os.replace, sw.append_fsync
 
@@ -498,7 +501,7 @@ class SweepFilesTest(TempDirTest):
     def test_late_line_for_another_project_is_parked_in_the_vault_when_history_is_full(self) -> None:
         s, roots, _lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
-        late = line("/elsewhere", 999, "UNIQUE LATE OTHER PROJECT")
+        late = line(self.path("elsewhere"), 999, "UNIQUE LATE OTHER PROJECT")
         real_replace, real_append = os.replace, sw.append_fsync
 
         def race_then_replace(src: str, dst: str) -> None:
@@ -540,7 +543,9 @@ class SweepFilesTest(TempDirTest):
 
     def test_traces_left_ignores_a_paste_another_project_now_uses(self) -> None:
         s, roots, lines = self.build()
-        shared = line("/elsewhere", 500, "now shared", {"1": {"id": 1, "type": "text", "contentHash": "vault01"}})
+        shared = line(
+            self.path("elsewhere"), 500, "now shared", {"1": {"id": 1, "type": "text", "contentHash": "vault01"}}
+        )
         Path(s.history).write_bytes(lines[0] + shared)
         left = sw.traces_left(s, roots, set(), {"vault01"})
         self.assertNotIn("paste_files", left)
@@ -554,7 +559,7 @@ class SweepFilesTest(TempDirTest):
         os.makedirs(archive)
         overflow = os.path.join(archive, sw.ARCHIVE_OVERFLOW)
         Path(overflow).write_bytes(b'{"half a li')
-        late = line("/elsewhere", 999, "rescued")
+        late = line(self.path("elsewhere"), 999, "rescued")
         real_append = sw.append_fsync
 
         def history_full(path: str, data: bytes, mode: int = 0o600) -> None:
@@ -571,7 +576,9 @@ class SweepFilesTest(TempDirTest):
 
     def test_a_vault_paste_is_caught_after_close_once_its_sharing_ends(self) -> None:
         s, roots, lines = self.build()
-        shared = line("/elsewhere", 500, "shares it", {"1": {"id": 1, "type": "text", "contentHash": "vault01"}})
+        shared = line(
+            self.path("elsewhere"), 500, "shares it", {"1": {"id": 1, "type": "text", "contentHash": "vault01"}}
+        )
         Path(s.history).write_bytes(Path(s.history).read_bytes() + shared)
         plan = sw.plan_sweep(s, roots)
         self.assertEqual(plan.pastes, [])  # still shared, so the sweep leaves it

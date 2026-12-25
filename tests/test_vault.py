@@ -366,6 +366,25 @@ class MigrationSafetyTest(VaultTestBase):
         self.assertIn("rename it aside", ctx.exception.hint)
         self.assertEqual((self.content / "edit-only-in-image").read_text(), "keep me")
 
+    def test_a_failure_clearing_the_mark_happens_before_the_image_goes_live(self) -> None:
+        mounted_at: list[str] = []
+
+        def record(image: str, mountpoint: str, passphrase: str) -> None:
+            mounted_at.append(mountpoint)
+            FakePlatform.attach(self.platform, image, mountpoint, passphrase)
+
+        with (
+            mock.patch.object(self.platform, "attach", side_effect=record),
+            mock.patch.object(vault.mf, "clear_copy_in_progress", side_effect=OSError(errno.EIO, "I/O error")),
+            self.assertRaises(FinvaultError),
+        ):
+            self.migrate()
+        self.assertNotIn(str(self.docs), mounted_at)
+        self.assertFalse(self.plain.exists())
+        self.assertTrue((self.content / ".finvault/copy-in-progress").exists())
+        self.assert_retry_succeeds()
+        self.assertFalse((self.docs / ".finvault/copy-in-progress").exists())
+
     def test_files_in_an_image_without_the_unfinished_mark_are_refused(self) -> None:
         (self.content / "unknown").write_text("not ours to delete")
         self.platform.calls.clear()

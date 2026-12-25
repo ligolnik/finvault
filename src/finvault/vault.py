@@ -401,6 +401,12 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
                 "stop programs writing there and run finvault migrate again",
                 diff,
             )
+        # Last chance to refuse while the copy is still disposable: a busy
+        # refusal here leaves the mark, so the retry can refresh the copy.
+        _require_idle(deps, src, recursive=True)
+        # Clear the mark before the image can ever be mounted at its real path,
+        # so no failure from here on can leave a live image marked disposable.
+        mf.clear_copy_in_progress(tmp)
     except OSError as exc:
         raise FinvaultError(
             f"could not finish the temporary copy of {name} ({exc})",
@@ -424,15 +430,6 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         os.rmdir(src)
         os.rename(plain, src)
         raise
-    # Open at the real path, the image may get edits from now on: clear the
-    # disposable mark first, so no later migrate can ever refresh it.
-    try:
-        mf.clear_copy_in_progress(src)
-    except OSError as exc:
-        raise FinvaultError(
-            f"could not mark the image for {name} as in use ({exc})",
-            f"keep {plain} and the image, lock, then see Rollback in the README",
-        ) from exc
     os.chmod(src, src_mode)
     try:
         mf.save_manifest(src, expected)

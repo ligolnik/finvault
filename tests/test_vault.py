@@ -345,6 +345,25 @@ class MigrationSafetyTest(VaultTestBase):
         self.assertEqual((self.plain / "report.txt").read_text(), "report a")
         self.assertEqual((self.docs / "report.txt").read_text(), "live edit")
         self.assertFalse((self.docs / ".finvault/migration-complete").exists())
+        # Exposed at the real path, so a later migrate must refuse this image.
+        self.assertTrue((self.docs / ".finvault/manifest.json").exists())
+
+    def test_a_busy_refusal_after_the_copy_leaves_the_image_retryable(self) -> None:
+        def copy_then_open(src: str, dst: str, *, delete: bool = False) -> None:
+            FakePlatform.rsync(self.platform, src, dst, delete=delete)
+            self.platform.busy[os.path.realpath(src)] = [Process(77, "editor", [src])]
+
+        with (
+            mock.patch.object(self.platform, "rsync", side_effect=copy_then_open),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_BUSY)
+        self.assertFalse(self.plain.exists())
+        self.assertFalse((self.content / ".finvault/manifest.json").exists())
+        self.platform.busy.clear()
+        self.assert_retry_succeeds()
+        self.assertTrue((self.docs / ".finvault/migration-complete").exists())
 
     def test_archive_rechecks_the_originals_after_copying(self) -> None:
         self.migrate()

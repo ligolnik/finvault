@@ -182,6 +182,12 @@ inside the vault:
 - `file-history/<sessionId>/`: backups for sessions with a `<sessionId>.jsonl` in a vaulted `~/.claude/projects` folder.
 - Scratchpad folders under `scratch_root` that match `scratch_globs` are deleted.
 
+The sweep follows symlinks when matching project paths, including a symlinked `claude_dir`.
+It treats composed and decomposed Unicode names as equivalent and respects each volume's case
+sensitivity. If a folder is gone, it compares the missing part of the path from the nearest
+existing parent. During `lock`, it remembers the project paths it matched so it can also check
+for late writes after the images close.
+
 `lock` plans the sweep again after each pass and closes the images only once nothing is left to move.
 It also refuses to close anything while the sweep can't check everything it must move: a projects,
 `file-history`, `paste-cache` or scratch folder it can't read, a `file-history` session that is a symlink,

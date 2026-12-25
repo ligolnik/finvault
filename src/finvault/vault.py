@@ -913,6 +913,7 @@ def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan
     assert archive_dir is not None
     vault_root = cfg.folder(cfg.sweep.archive_folder).path
     total: dict[str, object] | None = None
+    projects: set[str] = set()
     for attempt in range(1, SWEEP_ATTEMPTS + 2):
         try:
             plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive_dir)
@@ -923,12 +924,14 @@ def _run_sweep(cfg: Config, deps: Deps) -> tuple[dict[str, object], sw.SweepPlan
                     details={"problems": list(plan.problems)},
                 )
             if plan.is_empty():
+                plan.paths.projects.update(projects)
                 return (plan.counts() if total is None else total), plan
             if attempt > SWEEP_ATTEMPTS:
                 break
             if plan.vaulted:
                 _require_history_released(cfg, deps)
             done = sw.apply_sweep(plan, cfg.sweep, archive_dir, vault_root, cfg.vault_paths())
+            projects.update(plan.paths.projects)
             total = done if total is None else _add_counts(total, done)
         except ConcurrentChangeError:
             if attempt >= SWEEP_ATTEMPTS:
@@ -1011,7 +1014,9 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     if last_plan is not None and cfg.sweep is not None:
         # A session can still write about the vault after the last sweep pass
         # (history, pastes, backups, scratch); say so rather than report a clean lock.
-        left = sw.traces_left(cfg.sweep, cfg.vault_paths(), last_plan.session_ids, last_plan.paste_hashes)
+        left = sw.traces_left(
+            cfg.sweep, cfg.vault_paths(), last_plan.session_ids, last_plan.paste_hashes, last_plan.paths
+        )
         if left:
             data["written_while_locking"] = left
             if "history_lines" in left:

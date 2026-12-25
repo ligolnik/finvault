@@ -1,8 +1,7 @@
 """Move a vault's traces out of Claude Code's shared files.
 
-The functions above ``plan_sweep`` are pure and take sample data directly. The
-functions below it read and write the file system; their decisions come from the
-pure layer.
+History parsing and file selection operate on sample data. Project path
+comparisons also consult the filesystem, including while the images are open.
 """
 
 from __future__ import annotations
@@ -14,18 +13,20 @@ import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 
 from finvault.config import SweepSettings
 from finvault.errors import ConcurrentChangeError, FinvaultError
 from finvault.jsonutil import as_dict
 from finvault.pathutil import (
+    SweepRoot,
     append_fsync,
     ensure_dir_inside,
     fsync_dir,
-    is_under,
-    is_under_any,
     trim_partial_line,
+    under_sweep_roots,
     write_temp_beside,
 )
 
@@ -64,23 +65,6 @@ def parse_line(line: bytes) -> dict[str, object] | None:
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return as_dict(obj)
-
-
-def is_vaulted_line(line: bytes, roots: tuple[str, ...]) -> bool:
-    obj = parse_line(line)
-    if obj is None:
-        return False
-    project = obj.get("project")
-    return isinstance(project, str) and bool(project) and is_under_any(project, roots)
-
-
-def split_history(lines: list[bytes], roots: tuple[str, ...]) -> tuple[list[bytes], list[bytes]]:
-    """Return (kept, vaulted). Unparseable and blank lines are always kept."""
-    kept: list[bytes] = []
-    vaulted: list[bytes] = []
-    for line in lines:
-        (vaulted if is_vaulted_line(line, roots) else kept).append(line)
-    return kept, vaulted
 
 
 def paste_hashes(line: bytes) -> set[str]:
@@ -200,9 +184,51 @@ def _list(path: str) -> list[str] | None:
 
 
 @dataclass
+class SweepPaths:
+    roots: tuple[SweepRoot, ...]
+    projects: set[str]
+
+    @classmethod
+    def capture(cls, paths: tuple[str, ...], projects: set[str] | None = None) -> SweepPaths:
+        roots = tuple(SweepRoot.capture(p) for p in paths)
+        return cls(roots, set() if projects is None else projects)
+
+    def matches(self, project: str) -> bool:
+        # An alias seen while unlocked may disappear during detach.
+        if project in self.projects:
+            return True
+        if under_sweep_roots(project, self.roots):
+            self.projects.add(project)
+            return True
+        return False
+
+
+def is_vaulted_line(line: bytes, roots: tuple[str, ...] | Callable[[str], bool]) -> bool:
+    obj = parse_line(line)
+    project = obj.get("project") if obj else None
+    if not isinstance(project, str) or not project:
+        return False
+    matches = roots if callable(roots) else SweepPaths.capture(roots).matches
+    return matches(project)
+
+
+def split_history(lines: list[bytes], roots: tuple[str, ...] | SweepPaths) -> tuple[list[bytes], list[bytes]]:
+    """Return (kept, vaulted). Unparseable and blank lines are always kept."""
+    paths = SweepPaths.capture(roots) if isinstance(roots, tuple) else roots
+    # Resolve each distinct project only once per read, including unrelated projects.
+    matches = cache(paths.matches)
+    kept: list[bytes] = []
+    vaulted: list[bytes] = []
+    for line in lines:
+        (vaulted if is_vaulted_line(line, matches) else kept).append(line)
+    return kept, vaulted
+
+
+@dataclass
 class SweepPlan:
     history_path: str
     history_stamp: FileStamp | None
+    paths: SweepPaths
     kept: list[bytes] = field(default_factory=list[bytes])
     vaulted: list[bytes] = field(default_factory=list[bytes])
     pastes: list[str] = field(default_factory=list[str])
@@ -231,15 +257,6 @@ class SweepPlan:
         return not self.problems
 
 
-def expand_roots(paths: tuple[str, ...]) -> tuple[str, ...]:
-    roots: list[str] = []
-    for p in paths:
-        for v in (os.path.normpath(p), os.path.realpath(p)):
-            if v not in roots:
-                roots.append(v)
-    return tuple(roots)
-
-
 def read_archived_lines(archive_dir: str | None) -> list[bytes]:
     """History lines already in the vault's archive; [] when it is missing or locked."""
     if archive_dir is None:
@@ -256,9 +273,9 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
     ``archive_dir`` is the vault's sweep archive; its history lines name pastes
     that earlier, interrupted sweeps did not finish moving.
     """
-    roots = expand_roots(vault_paths)
+    paths = SweepPaths.capture(vault_paths)
     stamp = file_stamp(settings.history)
-    plan = SweepPlan(history_path=settings.history, history_stamp=stamp)
+    plan = SweepPlan(history_path=settings.history, history_stamp=stamp, paths=paths)
     if stamp is not None:
         links = os.lstat(settings.history).st_nlink
         if links > 1:
@@ -269,7 +286,7 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
             lines = split_lines(fh.read())
         if file_stamp(settings.history) != stamp:
             raise ConcurrentChangeError(settings.history)
-        plan.kept, plan.vaulted = split_history(lines, roots)
+        plan.kept, plan.vaulted = split_history(lines, paths)
     plan.problems.extend(
         f"{leftover} was left by an interrupted rewrite and may hold vault history; check it, then delete it"
         for leftover in _leftover_rewrites(settings.history)
@@ -293,12 +310,13 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
             plan.problems.extend(_hard_link_problems(paste))
 
     session_ids: set[str] = set()
-    for root in vault_paths:
-        if is_under(settings.projects_dir, root):
+    projects = SweepRoot.capture(settings.projects_dir)
+    for root, identity in zip(vault_paths, paths.roots, strict=True):
+        if under_sweep_roots(settings.projects_dir, (identity,)):
             # The whole projects folder is in the vault: every session there is a vault session.
             session_ids |= _all_project_sessions(settings.projects_dir, plan)
             continue
-        if not is_under(root, settings.projects_dir):
+        if not under_sweep_roots(root, (projects,)):
             continue
         names = _list(root)
         if names is None:
@@ -377,29 +395,46 @@ def _leftover_rewrites(history: str) -> list[str]:
 
 def vaulted_history_lines(settings: SweepSettings, vault_paths: tuple[str, ...]) -> int:
     """How many lines in the shared history belong to the vault right now."""
-    return len(split_history(read_lines(settings.history), expand_roots(vault_paths))[1])
+    return len(split_history(read_lines(settings.history), vault_paths)[1])
 
 
 def traces_left(
-    settings: SweepSettings, vault_paths: tuple[str, ...], session_ids: set[str], known_pastes: set[str]
+    settings: SweepSettings,
+    vault_paths: tuple[str, ...],
+    session_ids: set[str],
+    known_pastes: set[str],
+    before_close: SweepPaths | None = None,
 ) -> dict[str, object]:
     """What belongs in the vault but sits outside it now, for a check after the images close.
 
-    ``session_ids`` and ``known_pastes`` come from the last plan, made while the
-    projects folders and the archive could still be read. Pastes named by vault
-    lines still in the shared history are checked too.
+    The last plan supplies session ids, paste hashes and the identities seen
+    while the images were open. Check both the old and current roots for late
+    history lines, but only current mountpoints can explain unreadable folders.
     """
     out: dict[str, object] = {}
-    kept, vaulted = split_history(read_lines(settings.history), expand_roots(vault_paths))
+    paths = SweepPaths.capture(vault_paths)
+    current = paths.roots
+    if before_close is not None:
+        paths.roots += before_close.roots
+        paths.projects.update(before_close.projects)
+    try:
+        lines = read_lines(settings.history)
+    except PermissionError:
+        if not under_sweep_roots(settings.history, current):
+            raise FinvaultError(
+                f"can't read {settings.history} after closing the vault",
+                "check its permissions, then unlock and lock again",
+            ) from None
+        lines = []
+    kept, vaulted = split_history(lines, paths)
     if vaulted:
         out["history_lines"] = len(vaulted)
     unreadable: list[str] = []
-    roots = expand_roots(vault_paths)
 
     def cant_check(folder: str) -> bool:
         # A folder that can't be listed hides what is in it, so it is never taken
         # as empty, unless it is itself inside the vault (a closed, mode-000 image).
-        return _list(folder) is None and not is_under_any(folder, roots)
+        return _list(folder) is None and not under_sweep_roots(folder, current)
 
     for folder in (settings.paste_cache, os.path.dirname(settings.history) or "."):
         if cant_check(folder):
@@ -601,7 +636,7 @@ def _commit_history(
     archive_file: str,
     add: list[bytes],
     *,
-    roots: tuple[str, ...],
+    roots: tuple[str, ...] | SweepPaths,
 ) -> int:
     """Rewrite history atomically and return how many late-appended lines were recovered.
 
@@ -650,7 +685,14 @@ def _commit_history(
         failures.append(exc)
     late = split_lines(tail)
     if late:
-        failures.extend(_save_late_lines(path, mode, archive_file, *split_history(late, roots)))
+        try:
+            kept, vaulted = split_history(late, roots)
+        except FinvaultError:
+            # The old file has been unlinked. Preserve every line for a retry
+            # if a project path could not be checked.
+            _save_late_lines(path, mode, archive_file, late, [])
+            raise
+        failures.extend(_save_late_lines(path, mode, archive_file, kept, vaulted))
     if failures:
         raise failures[0]
     return len(late)
@@ -735,7 +777,7 @@ def apply_sweep(
             b"".join(plan.kept),
             archive_file,
             add,
-            roots=expand_roots(vault_paths),
+            roots=SweepPaths.capture(vault_paths, plan.paths.projects),
         )
         report["history_lines_archived"] = len(add)
         report["history_lines_written_meanwhile"] = late

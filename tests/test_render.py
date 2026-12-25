@@ -145,7 +145,7 @@ class RenderTest(unittest.TestCase):
             out.splitlines(),
             [
                 "Already locked: docs",
-                "Vault traces outside the vault (unlock, then lock to sweep them):",
+                "Vault traces outside the vault:",
                 "  history lines: 2",
                 "  leftover temp files: ~/.t.tmp",
                 "  paste files: abc",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -291,6 +292,40 @@ class SweepFilesTest(TempDirTest):
             sw.apply_sweep(plan, s, archive, roots[0], roots)
         self.assertEqual(Path(s.history).read_bytes(), lines[0] + lines[3] + lines[4] + late)
 
+    def test_history_swap_defers_interrupts_until_late_lines_are_saved(self) -> None:
+        s, roots, lines = self.build()
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        late = line("/elsewhere", 999, "late")
+        real_replace = os.replace
+
+        def append_then_replace(src: str, dst: str) -> None:
+            with open(s.history, "ab") as fh:
+                fh.write(late)
+            real_replace(src, dst)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+
+                def interrupt_sync(_path: str, pending: signal.Signals = sig) -> None:
+                    signal.raise_signal(pending)
+
+                Path(s.history).write_bytes(b"".join(lines))
+                plan = sw.plan_sweep(s, roots, archive)
+                previous = signal.signal(sig, signal.default_int_handler)
+                mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {sig})
+                try:
+                    with (
+                        mock.patch.object(sw.os, "replace", side_effect=append_then_replace),
+                        mock.patch.object(sw, "fsync_dir", side_effect=interrupt_sync),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        sw.apply_sweep(plan, s, archive, roots[0], roots)
+                    self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), mask - {sig})
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    signal.signal(sig, previous)
+                self.assertEqual(Path(s.history).read_bytes(), lines[0] + lines[3] + lines[4] + late)
+
     def test_restore_history_puts_lines_back_in_order(self) -> None:
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
@@ -343,6 +378,8 @@ class SweepFilesTest(TempDirTest):
         with mock.patch.object(sw.os, "replace", side_effect=race_then_replace):
             report = sw.apply_sweep(plan, s, archive, roots[0], roots)
         self.assertEqual(report["history_lines_written_meanwhile"], 2)
+        self.assertEqual(report["history_lines"], 3)
+        self.assertEqual(report["history_lines_archived"], 3)
         self.assertEqual(Path(s.history).read_bytes(), lines[0] + lines[3] + lines[4] + late_kept)
         self.assertEqual(Path(archive, "history.jsonl").read_bytes(), lines[1] + lines[2] + late_vaulted)
 
@@ -667,6 +704,88 @@ class SweepFilesTest(TempDirTest):
         self.assertEqual(Path(self.path("b", "f.txt")).read_text(), "old")
         self.assertFalse(os.path.exists(src))
 
+    def test_move_file_recovers_a_replacement_at_the_last_source_operation(self) -> None:
+        src = self.write("session/backup", "old")
+        replacement = self.write("replacement", "new")
+        dst = self.path("vault", "backup")
+        real_rename, real_unlink = os.rename, os.unlink
+
+        def save_if_source(path: str) -> None:
+            if path == src:
+                os.replace(replacement, src)
+
+        def save_then_rename(path: str, target: str) -> None:
+            save_if_source(path)
+            real_rename(path, target)
+
+        def save_then_unlink(path: str) -> None:
+            save_if_source(path)
+            real_unlink(path)
+
+        with (
+            mock.patch.object(sw.os, "rename", side_effect=save_then_rename),
+            mock.patch.object(sw.os, "unlink", side_effect=save_then_unlink),
+            self.assertRaises(ConcurrentChangeError),
+        ):
+            sw.move_file(src, dst, self.tmp)
+        self.assertEqual(Path(src).read_text(), "new")
+        self.assertFalse(os.path.exists(dst))
+        sw.move_file(src, dst, self.tmp)
+        self.assertEqual(Path(dst).read_text(), "new")
+
+    def test_interrupted_source_claims_are_reported_and_preserved(self) -> None:
+        s, roots, _lines = self.build()
+        real_rename = os.rename
+
+        def interrupt_after_rename(src: str, dst: str) -> None:
+            real_rename(src, dst)
+            raise KeyboardInterrupt
+
+        for src in (Path(s.file_history, "sess-a", "abc@v1"), Path(s.paste_cache, "vault01.txt")):
+            with self.subTest(src=src):
+                data = src.read_bytes()
+                with (
+                    mock.patch.object(sw.os, "rename", side_effect=interrupt_after_rename),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    sw.move_file(str(src), os.path.join(roots[0], src.name), roots[0])
+                recovery = next(src.parent.glob(".finvault-move-*"))
+                plan = sw.plan_sweep(s, roots)
+                self.assertTrue(any(str(recovery) in problem for problem in plan.problems))
+                self.assertEqual(recovery.read_bytes(), data)
+
+    def test_claim_rollback_never_overwrites_a_second_save(self) -> None:
+        s, roots, _lines = self.build()
+        src = Path(s.file_history, "sess-a", "abc@v1")
+        first = self.write("replacement", "first save")
+        real_rename = os.rename
+
+        def save_twice(path: str, target: str) -> None:
+            os.replace(first, path)
+            real_rename(path, target)
+            src.write_text("second save")
+
+        with mock.patch.object(sw.os, "rename", side_effect=save_twice), self.assertRaises(FinvaultError) as ctx:
+            sw.move_file(str(src), os.path.join(roots[0], src.name), roots[0])
+        self.assertIn("problems", ctx.exception.details)
+        self.assertEqual(src.read_text(), "second save")
+        recovery = next(src.parent.glob(".finvault-move-*"))
+        self.assertEqual(recovery.read_text(), "first save")
+        self.assertFalse(sw.plan_sweep(s, roots).is_complete())
+
+    def test_sweep_refuses_a_different_archived_paste_without_numbering_it(self) -> None:
+        s, roots, _lines = self.build()
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        cache = Path(archive, "paste-cache")
+        cache.mkdir(parents=True)
+        (cache / "vault01.txt").write_text("different")
+        with self.assertRaises(FinvaultError) as ctx:
+            sw.apply_sweep(sw.plan_sweep(s, roots, archive), s, archive, roots[0], roots)
+        self.assertIn("compare", ctx.exception.hint)
+        self.assertEqual(Path(s.paste_cache, "vault01.txt").read_text(), "vault paste")
+        self.assertEqual(os.listdir(cache), ["vault01.txt"])
+        self.assertEqual((cache / "vault01.txt").read_text(), "different")
+
     def test_move_file_keeps_a_source_written_during_the_copy(self) -> None:
         src = self.write("a/backup", "first")
         real_copy = sw.shutil.copyfileobj
@@ -683,8 +802,9 @@ class SweepFilesTest(TempDirTest):
         ):
             sw.move_file(src, self.path("vault", "backup"), self.path("vault"))
         self.assertEqual(Path(src).read_text(), "first second")
+        self.assertEqual(os.listdir(self.path("vault")), [])
         sw.move_file(src, self.path("vault", "backup"), self.path("vault"))
-        self.assertEqual(Path(self.path("vault", "backup.1")).read_text(), "first second")
+        self.assertEqual(Path(self.path("vault", "backup")).read_text(), "first second")
         self.assertFalse(os.path.exists(src))
 
     def test_move_file_never_writes_through_a_symlink_put_at_the_destination(self) -> None:

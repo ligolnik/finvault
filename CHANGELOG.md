@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.22 — 2026-12-25
+
+### Fixed
+
+Findings 10 (option A), 11, 19 and 27 from the Codex review of 0.1.15 (with Claude review findings 11 and 12). Each has a regression test that fails on the old code.
+
+- The sweep deleted a moved backup by name after checking it, so a replacement saved in between was deleted uncopied, and a writer that still had the file open lost its bytes. `lock` now refuses (exit 3) while a process has a session's backups open, and claims each source under a recovery name, confirms it is the exact file copied, and only then removes it; otherwise it renames it back and moves it again. Leftover recovery names are reported at the next run, never deleted unchecked.
+- A paste that changed during its copy left the partial copy under its final name and the full one as `.1`, and `restore-history` brought back the partial one. A copy now gets its final name only once the source is confirmed unchanged.
+- Ctrl-C or a termination signal between the history swap and saving the late lines lost those lines. Both signals are now held off for that stretch and delivered afterwards. The README lists a crash or power cut in that window as a known limit.
+- Exit 5 said "nothing was changed" after an earlier pass had already moved lines, and a retried `lock` reported only its last pass. Totals now add up across passes, and exit 5 says what was moved before the file kept changing ("partly swept: …; run finvault lock again to finish").
 ## 0.1.21 — 2026-12-25
 
 ### Fixed

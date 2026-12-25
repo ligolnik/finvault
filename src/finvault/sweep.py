@@ -6,14 +6,18 @@ comparisons also consult the filesystem, including while the images are open.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import tempfile
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 
@@ -38,6 +42,7 @@ ARCHIVE_PASTE_CACHE = "paste-cache"
 # Late lines for other projects that could not go back into the shared history
 # (a full main disk). restore-history merges them back.
 ARCHIVE_OVERFLOW = "history-overflow.jsonl"
+MOVE_PREFIX = ".finvault-move-"
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
@@ -291,6 +296,25 @@ class SweepPlan:
         return not self.problems
 
 
+@dataclass
+class SweepProgress:
+    """Completed work across passes, including a pass interrupted by a concurrent change."""
+
+    counts: Counter[str] = field(default_factory=Counter[str])
+    backup_files: int = 0  # A session can be partly moved before its folder is removed.
+
+    def report(self) -> dict[str, object]:
+        return {
+            "history_lines": 0,
+            "paste_files": 0,
+            "file_history_folders": 0,
+            "scratch_folders": 0,
+            "unreadable_project_folders": 0,
+            "problems": [],
+            **self.counts,
+        }
+
+
 def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_dir: str | None = None) -> SweepPlan:
     """Read the shared files and decide what a sweep would move. Changes nothing.
 
@@ -320,10 +344,13 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
         f"{leftover} was left by an interrupted rewrite and may hold vault history; check it, then delete it"
         for leftover in _leftover_rewrites(settings.history, unreadable)
     )
-    plan.problems.extend(
-        f"{leftover} was left by an interrupted paste restore and holds a vault paste; check it, then delete it"
-        for leftover in _leftover_temps(settings.paste_cache, ".finvault-", unreadable)
-    )
+    for leftover in _leftover_temps(settings.paste_cache, ".finvault-", unreadable, recoveries=True):
+        if _is_recovery(os.path.basename(leftover)):
+            plan.problems.append(_recovery_problem(leftover))
+        else:
+            plan.problems.append(
+                f"{leftover} was left by an interrupted paste restore and holds a vault paste; check it, then delete it"
+            )
     plan.problems.extend(f"can't read {folder}. Fix its permissions, then lock again" for folder in unreadable)
     archived: list[bytes] = []
     if archive_dir is not None:
@@ -383,7 +410,10 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
             plan.problems.append(f"{entry} is a symlink; finvault won't follow it out of {settings.file_history}")
         elif stat.S_ISDIR(mode):
             plan.file_history.append(name)
-            for dirpath, _dirs, files in os.walk(entry, onerror=_raise_walk_error):
+            for dirpath, dirs, files in os.walk(entry, onerror=_raise_walk_error):
+                plan.problems.extend(
+                    _recovery_problem(os.path.join(dirpath, f)) for f in dirs + files if _is_recovery(f)
+                )
                 for f in files:
                     plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
 
@@ -429,13 +459,25 @@ def _hard_link_problems(path: str) -> list[str]:
     return []
 
 
-def _leftover_temps(folder: str, prefix: str, unreadable: list[str]) -> list[str]:
-    """Temp files named ``<prefix>*.tmp`` that a killed finvault left in ``folder``."""
+def _leftover_temps(folder: str, prefix: str, unreadable: list[str], *, recoveries: bool = False) -> list[str]:
+    """Scan once for interrupted writes and, in the paste cache, interrupted moves."""
     names = _list(folder)
     if names is None:
         unreadable.append(folder)
         return []
-    return [os.path.join(folder, n) for n in names if n.startswith(prefix) and n.endswith(".tmp")]
+    return [
+        os.path.join(folder, n)
+        for n in names
+        if (n.startswith(prefix) and n.endswith(".tmp")) or (recoveries and _is_recovery(n))
+    ]
+
+
+def _is_recovery(name: str) -> bool:
+    return name.startswith(MOVE_PREFIX) and name.endswith(".recover")
+
+
+def _recovery_problem(path: str) -> str:
+    return f"{path} was left by an interrupted move; compare it with the archive and recover it by hand before retrying"
 
 
 def _leftover_rewrites(history: str, unreadable: list[str]) -> list[str]:
@@ -487,7 +529,7 @@ def traces_left(
     if pastes:
         out["paste_files"] = pastes
     leftovers = _leftover_rewrites(settings.history, unreadable)
-    leftovers += _leftover_temps(settings.paste_cache, ".finvault-", unreadable)
+    leftovers += _leftover_temps(settings.paste_cache, ".finvault-", unreadable, recoveries=True)
     if leftovers:
         out["leftover_temps"] = leftovers
     fh_names = _list(settings.file_history)
@@ -518,7 +560,13 @@ def traces_left(
     return out
 
 
-def _free_name(dst: str) -> str:
+def _free_name(dst: str, *, paste: bool) -> str:
+    if paste:
+        # restore-history can only match a paste to its original hash.
+        raise FinvaultError(
+            f"a paste already exists at {dst}",
+            "compare the shared and archived pastes, keep the correct copy at that name, then retry",
+        )
     n = 1
     while os.path.lexists(f"{dst}.{n}"):
         n += 1
@@ -540,19 +588,66 @@ def _same_content(a: str, b: str) -> bool:
                 return True
 
 
+def _move_identity(st: os.stat_result) -> tuple[int, ...]:
+    """File identity and contents metadata that survive a rename."""
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns)
+
+
 def _identity(st: os.stat_result) -> tuple[int, ...]:
     # ctime moves on every write and can't be set back, unlike mtime.
-    return (st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return (*_move_identity(st), st.st_ctime_ns)
 
 
-def _unlink_unchanged(src: str, before: os.stat_result) -> None:
-    """Delete ``src`` only if nothing wrote to it since ``before``; otherwise keep it for a later pass."""
+class ChangeAfterCopy(ConcurrentChangeError):
+    """A new archive copy was synced, but the source changed again before removal."""
+
+
+@contextmanager
+def _claim_source(src: str, before: os.stat_result, *, existing: bool = False) -> Generator[None, None, None]:
+    """Take the name out of circulation before publishing. Never unlink the public name."""
     if _identity(os.lstat(src)) != _identity(before):
         raise ConcurrentChangeError(src)
-    os.unlink(src)
+    name = os.path.basename(src)
+    suffix = f".{name}.recover" if len(os.fsencode(name)) <= 200 else ".recover"
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(src), prefix=MOVE_PREFIX, suffix=suffix, delete=False) as slot:
+        recovery = slot.name
+        reserved = os.fstat(slot.fileno())
+    try:
+        os.rename(src, recovery)
+    except OSError as exc:
+        if _identity(os.lstat(recovery)) == _identity(reserved):
+            os.unlink(recovery)  # Only the empty reservation.
+        raise FinvaultError(f"cannot rename {src}: {exc}", "check the folder's permissions and retry") from exc
+
+    done = False
+    try:
+        claimed = os.lstat(recovery)
+        # Rename itself changes ctime. Check everything else against the copy,
+        # then use the new ctime to detect writes while we sync the archive.
+        if _move_identity(claimed) != _move_identity(before):
+            raise ConcurrentChangeError(src)
+        yield
+        if _identity(os.lstat(recovery)) != _identity(claimed):
+            if existing:
+                raise ConcurrentChangeError(src)
+            raise ChangeAfterCopy(src)
+        done = True
+    finally:
+        if not done:
+            # A second save may already have recreated src. A rename back would
+            # overwrite it, so restore the name with an exclusive hard link.
+            try:
+                os.link(recovery, src, follow_symlinks=False)
+            except OSError as exc:
+                raise FinvaultError(
+                    f"cannot put {recovery} back at {src}: {exc}",
+                    "compare both files and recover the interrupted move by hand, then retry",
+                    details={"problems": [_recovery_problem(recovery)]},
+                ) from exc
+        os.unlink(recovery)
 
 
-def _link_in(tmp: str, dst: str) -> str:
+def _link_in(tmp: str, dst: str, *, paste: bool) -> str:
     """Give ``tmp`` the name ``dst`` (or a free ``dst.N``), never replacing or following an entry."""
     target = dst
     while True:
@@ -560,10 +655,10 @@ def _link_in(tmp: str, dst: str) -> str:
             os.link(tmp, target)
             return target
         except FileExistsError:
-            target = _free_name(dst)
+            target = _free_name(dst, paste=paste)
 
 
-def _copy_in(src: str, dst: str, before: os.stat_result) -> str:
+def _copy_in(src: str, dst: str, before: os.stat_result, *, paste: bool) -> str:
     """Copy regular file ``src`` into a new private file and link it in at ``dst``."""
     folder = os.path.dirname(dst)
     src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
@@ -578,12 +673,15 @@ def _copy_in(src: str, dst: str, before: os.stat_result) -> str:
                 os.fchmod(out.fileno(), stat.S_IMODE(before.st_mode))
                 os.fsync(out.fileno())
             os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
-            return _link_in(tmp, dst)
+            with _claim_source(src, before):
+                placed = _link_in(tmp, dst, paste=paste)
+                fsync_dir(folder)
+                return placed
         finally:
             os.unlink(tmp)
 
 
-def _symlink_in(link: str, dst: str) -> str:
+def _symlink_in(link: str, dst: str, *, paste: bool) -> str:
     target = dst
     while True:
         try:
@@ -592,20 +690,22 @@ def _symlink_in(link: str, dst: str) -> str:
         except FileExistsError:
             if os.path.islink(target) and os.readlink(target) == link:
                 return target
-            target = _free_name(dst)
+            target = _free_name(dst, paste=paste)
 
 
-def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True) -> str:
-    """Move one file into the vault below ``root``; an existing different file is kept beside it.
+def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True, paste: bool = False) -> str:
+    """Move one file below ``root``. Number conflicting backups and refuse conflicting pastes.
 
     The copy is written to a new private file and linked in, so an entry put
     at ``dst`` meanwhile is never replaced or followed. ``src`` is deleted only
     after the copy's folder entry is on disk and only if ``src`` is unchanged.
     """
+    if _is_recovery(os.path.basename(src)):
+        raise FinvaultError(_recovery_problem(src), "recover the file by hand, then run the command again")
     folder = os.path.dirname(dst)
     ensure_dir_inside(folder, root, DIR_MODE)
     before = os.lstat(src)
-    if not allow_symlink and stat.S_ISLNK(before.st_mode):
+    if (paste or not allow_symlink) and stat.S_ISLNK(before.st_mode):
         raise FinvaultError(f"{src} is a symlink", "replace it with the file it points to, or remove it")
     problems = _hard_link_problems(src)
     if problems:
@@ -613,28 +713,30 @@ def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True) -> s
     if os.path.lexists(dst):
         dst_before = os.lstat(dst)
         if _same_content(src, dst):
-            fsync_dir(folder)
-            # The copy already there counts only if it is still the one compared.
-            if _identity(os.lstat(dst)) != _identity(dst_before):
-                raise ConcurrentChangeError(dst)
-            _unlink_unchanged(src, before)
+            with _claim_source(src, before, existing=True):
+                fsync_dir(folder)
+                # The copy already there counts only if it is still the one compared.
+                if _identity(os.lstat(dst)) != _identity(dst_before):
+                    raise ConcurrentChangeError(dst)
             return dst
     if stat.S_ISLNK(before.st_mode):
-        placed = _symlink_in(os.readlink(src), dst)
-    elif stat.S_ISREG(before.st_mode):
-        placed = _copy_in(src, dst, before)
-    else:
-        raise FinvaultError(f"{src} is not a regular file or symlink", "move or delete it by hand, then lock again")
-    fsync_dir(folder)
-    _unlink_unchanged(src, before)
-    return placed
+        link = os.readlink(src)
+        with _claim_source(src, before):
+            placed = _symlink_in(link, dst, paste=paste)
+            fsync_dir(folder)
+            return placed
+    if stat.S_ISREG(before.st_mode):
+        return _copy_in(src, dst, before, paste=paste)
+    raise FinvaultError(f"{src} is not a regular file or symlink", "move or delete it by hand, then lock again")
 
 
-def move_tree(src: str, dst: str, root: str) -> int:
+def move_tree(src: str, dst: str, root: str, *, progress: SweepProgress | None = None) -> int:
     """Move a folder into the vault below ``root`` file by file, merging with what is there."""
     if os.path.islink(src) or not os.path.isdir(src):
         raise FinvaultError(f"{src} is a symlink or not a folder", "finvault won't follow it; move it by hand")
-    moved = 0
+    if progress is None:
+        progress = SweepProgress()
+    initial = progress.backup_files
     for dirpath, dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
         rel = os.path.relpath(dirpath, src)
         target = dst if rel == "." else os.path.join(dst, rel)
@@ -644,13 +746,18 @@ def move_tree(src: str, dst: str, root: str) -> int:
             if os.path.islink(full):
                 move_file(full, os.path.join(target, name), root)
                 dirnames.remove(name)
-                moved += 1
+                progress.backup_files += 1
         for name in filenames:
             move_file(os.path.join(dirpath, name), os.path.join(target, name), root)
-            moved += 1
+            progress.backup_files += 1
     for dirpath, _dirnames, _files in os.walk(src, topdown=False):
-        os.rmdir(dirpath)
-    return moved
+        try:
+            os.rmdir(dirpath)
+        except OSError as exc:
+            if exc.errno == errno.ENOTEMPTY:
+                raise ConcurrentChangeError(dirpath) from exc
+            raise
+    return progress.backup_files - initial
 
 
 def _open_scratch_root(root: str) -> int | None:
@@ -687,21 +794,22 @@ def _scratch_folders(settings: SweepSettings, warnings: list[str] | None = None)
     return folders
 
 
-def _delete_scratch(path: str, scratch_root: str) -> None:
+def _delete_scratch(path: str, scratch_root: str) -> bool:
     if os.path.dirname(path) != os.path.normpath(scratch_root):
         raise FinvaultError(f"refusing to delete {path} outside {scratch_root}", "check scratch_root, then lock again")
     fd = _open_scratch_root(scratch_root)
     if fd is None:
-        return
+        return False
     name = os.path.basename(path)
     try:
         try:
             mode = os.lstat(name, dir_fd=fd).st_mode
         except FileNotFoundError:
-            return
+            return False
         if not stat.S_ISDIR(mode):
             raise ConcurrentChangeError(path)
         shutil.rmtree(name, dir_fd=fd)
+        return True
     except OSError as exc:
         raise FinvaultError(f"can't remove {path}", "check its contents and permissions, then lock again") from exc
     finally:
@@ -724,6 +832,7 @@ def _commit_history(
     add: list[bytes],
     *,
     roots: tuple[str, ...] | SweepPaths,
+    progress: SweepProgress | None = None,
 ) -> int:
     """Rewrite history atomically and return how many late-appended lines were recovered.
 
@@ -739,12 +848,13 @@ def _commit_history(
     mode = stat.S_IMODE(os.stat(path).st_mode)
     tmp = write_temp_beside(path, new_content, mode)
     committed = False
-    tail = b""
     try:
         if file_stamp(path) != stamp:
             raise ConcurrentChangeError(path)
         if add:
             _append_history(archive_file, b"".join(add), FILE_MODE)
+        if progress is not None:
+            progress.counts["history_lines_archived"] += len(add)
         old_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             st = os.fstat(old_fd)
@@ -755,34 +865,40 @@ def _commit_history(
                     f"{path} has {st.st_nlink} hard links; another name for it would keep the swept lines",
                     "remove the other names for the file, then run the command again",
                 )
-            os.replace(tmp, path)
-            committed = True
-            tail = _read_tail(old_fd, stamp[0])
+            # After replace, this descriptor and then memory hold the only
+            # copy of a late append. Deliver pending signals after saving it.
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                os.replace(tmp, path)
+                committed = True
+                tail = _read_tail(old_fd, stamp[0])
+                failures: list[OSError] = []
+                try:
+                    fsync_dir(os.path.dirname(path))
+                except OSError as exc:
+                    if exc.filename is None:
+                        exc.filename = os.path.dirname(path)
+                    failures.append(exc)
+                late = split_lines(tail)
+                if late:
+                    try:
+                        kept, vaulted = split_history(late, roots)
+                    except FinvaultError:
+                        # The old inode is unlinked. Preserve even unclassifiable
+                        # lines before restoring the signal mask.
+                        _save_late_lines(path, mode, archive_file, late, [])
+                        raise
+                    failures.extend(_save_late_lines(path, mode, archive_file, kept, vaulted, progress=progress))
+                if failures:
+                    raise failures[0]
+                return len(late)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         finally:
             os.close(old_fd)
     finally:
         if not committed and os.path.exists(tmp):
             os.unlink(tmp)
-    failures: list[OSError] = []
-    try:
-        fsync_dir(os.path.dirname(path))
-    except OSError as exc:
-        if exc.filename is None:
-            exc.filename = os.path.dirname(path)
-        failures.append(exc)
-    late = split_lines(tail)
-    if late:
-        try:
-            kept, vaulted = split_history(late, roots)
-        except FinvaultError:
-            # The old file has been unlinked. Preserve every line for a retry
-            # if a project path could not be checked.
-            _save_late_lines(path, mode, archive_file, late, [])
-            raise
-        failures.extend(_save_late_lines(path, mode, archive_file, kept, vaulted))
-    if failures:
-        raise failures[0]
-    return len(late)
 
 
 def _append_history(path: str, data: bytes, mode: int) -> None:
@@ -814,7 +930,15 @@ def _append_history(path: str, data: bytes, mode: int) -> None:
             os.close(fd)
 
 
-def _save_late_lines(path: str, mode: int, archive_file: str, kept: list[bytes], vaulted: list[bytes]) -> list[OSError]:
+def _save_late_lines(
+    path: str,
+    mode: int,
+    archive_file: str,
+    kept: list[bytes],
+    vaulted: list[bytes],
+    *,
+    progress: SweepProgress | None = None,
+) -> list[OSError]:
     """Write late lines where they belong, each destination tried on its own.
 
     Memory holds the only copy, so a failure never stops the other write. Vaulted
@@ -836,7 +960,11 @@ def _save_late_lines(path: str, mode: int, archive_file: str, kept: list[bytes],
                 failures.append(again)
     if vaulted:
         try:
-            _append_history(archive_file, b"".join(new_archive_lines(read_lines(archive_file), vaulted)), FILE_MODE)
+            add = new_archive_lines(read_lines(archive_file), vaulted)
+            _append_history(archive_file, b"".join(add), FILE_MODE)
+            if progress is not None:
+                progress.counts["history_lines"] += len(vaulted)
+                progress.counts["history_lines_archived"] += len(add)
         except OSError as exc:
             failures.append(exc)
             try:
@@ -875,7 +1003,13 @@ def _ensure_archive(archive_dir: str, vault_root: str, *, create: bool) -> None:
 
 
 def apply_sweep(
-    plan: SweepPlan, settings: SweepSettings, archive_dir: str, vault_root: str, vault_paths: tuple[str, ...]
+    plan: SweepPlan,
+    settings: SweepSettings,
+    archive_dir: str,
+    vault_root: str,
+    vault_paths: tuple[str, ...],
+    *,
+    progress: SweepProgress | None = None,
 ) -> dict[str, object]:
     """Carry out a plan. History goes first: if it changed, nothing else moves.
 
@@ -890,14 +1024,16 @@ def apply_sweep(
             "fix each problem listed (or use lock --skip-sweep to close without sweeping), then run it again",
             details={"problems": list(plan.problems)},
         )
-    report = dict(plan.counts())
+    if progress is None:
+        progress = SweepProgress()
+    counts = progress.counts
     if plan.is_empty():
-        return report
+        return progress.report()
     _ensure_archive(archive_dir, vault_root, create=True)
     archive_file = os.path.join(archive_dir, ARCHIVE_HISTORY)
     trimmed = trim_partial_line(archive_file)
     if trimmed:
-        report["archive_partial_bytes_trimmed"] = trimmed
+        counts["archive_partial_bytes_trimmed"] += trimmed
     if plan.vaulted and plan.history_stamp is not None:
         add = new_archive_lines(read_lines(archive_file), plan.vaulted)
         late = _commit_history(
@@ -907,22 +1043,27 @@ def apply_sweep(
             archive_file,
             add,
             roots=SweepPaths.capture(vault_paths, plan.paths.projects),
+            progress=progress,
         )
-        report["history_lines_archived"] = len(add)
-        report["history_lines_written_meanwhile"] = late
+        counts["history_lines"] += len(plan.vaulted)
+        counts["history_lines_written_meanwhile"] += late
     for h in plan.pastes:
         src = os.path.join(settings.paste_cache, f"{h}.txt")
         if os.path.lexists(src):
-            move_file(src, os.path.join(archive_dir, ARCHIVE_PASTE_CACHE, f"{h}.txt"), vault_root, allow_symlink=False)
+            move_file(src, os.path.join(archive_dir, ARCHIVE_PASTE_CACHE, f"{h}.txt"), vault_root, paste=True)
+            counts["paste_files"] += 1
     for sid in plan.file_history:
         move_tree(
             os.path.join(settings.file_history, sid),
             os.path.join(archive_dir, ARCHIVE_FILE_HISTORY, sid),
             vault_root,
+            progress=progress,
         )
+        counts["file_history_folders"] += 1
     for path in plan.scratch:
-        _delete_scratch(path, settings.scratch_root)
-    return report
+        if _delete_scratch(path, settings.scratch_root):
+            counts["scratch_folders"] += 1
+    return progress.report()
 
 
 def restore_history(settings: SweepSettings, archive_dir: str, vault_root: str) -> dict[str, object]:

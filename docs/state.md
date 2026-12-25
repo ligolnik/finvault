@@ -62,7 +62,9 @@ next to the checksum list.
   anything in, and removes it at the temporary mount after its last checks, before
   the image is ever mounted at its real path. While it exists, the image has only
   been mounted at a temporary path, so its contents are a disposable copy of the
-  intact original. An image is never live with the mark.
+  intact original. An image is never live with the mark: if `unlock` opens one
+  that still has it (its source was moved aside), it clears the mark, closes the
+  image again and reports it as an unfinished copy to rename aside.
 - `migration-complete`: `migrate` creates it last, after renaming the original to
   `.plain`, mounting the image at its real path and checking both copies.
 

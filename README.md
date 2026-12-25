@@ -155,6 +155,12 @@ Keep programs that write to these folders closed until the checks finish. If
 `migrate` or `archive` reports a mismatch (exit `4`), keep both copies and compare
 the listed files. Changes in `.plain` may be newer than the image or archive.
 
+### When a folder outgrows its image
+
+Run `finvault lock` and check that the image is closed. Then run
+`hdiutil resize -size <new> <image>`, using a larger total size such as `16g` and the path
+`<state_dir>/images/<name>.sparsebundle`. Run `finvault unlock` to use the extra space.
+
 ## Daily routine
 
 ```sh
@@ -180,7 +186,7 @@ inside the vault:
 - `history.jsonl`: lines whose `project` is a vault folder or sits under one. The remaining lines are written back atomically (temp file, fsync, rename). If the file's size or modification time changes during the run, the sweep stops with no changes, and `lock` retries. A line another session appends in the instant of the rename is read back from the old file and sorted into the archive or the new history.
 - `paste-cache/<hash>.txt`: files referenced only by the moved lines, or by lines already in the archive (so a paste left behind by an interrupted sweep is found again).
 - `file-history/<sessionId>/`: backups for sessions with a `<sessionId>.jsonl` in a vaulted `~/.claude/projects` folder.
-- Scratchpad folders under `scratch_root` that match `scratch_globs` are deleted.
+- Only real folders directly under `scratch_root` that match `scratch_globs` are deleted. Matching files and symlinks are left alone with a warning. A symlink at `scratch_root` blocks the sweep.
 
 The sweep follows symlinks when matching project paths, including a symlinked `claude_dir`.
 It treats composed and decomposed Unicode names as equivalent and respects each volume's case
@@ -194,18 +200,25 @@ It also refuses to close anything while the sweep can't check everything it must
 a `history.jsonl`, paste or backup with a second hard link, or a temp file a killed history rewrite or
 paste restore left behind (`.history.jsonl.*.tmp`, `paste-cache/.finvault-*.tmp`). The reasons are listed under `problems`; fix them, or
 use `lock --skip-sweep` to close without sweeping.
+An unreadable archive history can hide pastes left by an interrupted sweep. It blocks the sweep,
+as does a symlink in place of a paste to be moved. If a damaged history line mentions a vault path,
+`lock` reports its line number under `problems`. Repair the line and lock again.
 Each file is copied into a new private file in the archive and linked in, so nothing is written through
 a symlink placed there, and the source is deleted only if it did not change during the copy.
 A half-written last line in the archive (from a full disk, say) is cut before the next append.
 If the archive fills up while saving lines written during the history rename, those lines go back into
 `history.jsonl`, so the next sweep finds them.
+If the main disk fills up instead, finvault rolls back a partial append and saves the other projects'
+lines in the vault for `restore-history`.
 Before each rewrite of `history.jsonl` (and before `restore-history`), `lsof` checks who has it open.
 A process that keeps it open, rather than opening, appending and closing, would go on appending to the
 replaced file and lose those lines, so the sweep refuses with exit `3` and lists it under `busy`.
 `status` shows such processes as `history_holders`.
 Claude Code opens, appends and closes the file for each entry, so this doesn't block `lock` in normal use
 (checked with `lsof` against 42 running sessions while the file grew).
-The archive folder must be a real folder inside the unlocked image: the sweep refuses a symlink anywhere on the way.
+Both the sweep and `restore-history` require a real archive folder inside the unlocked image with no symlink on the way.
+If `restore-history` can't list the archived pastes, it exits `1` and reports how many lines it restored.
+Fix the folder permissions and run it again. It skips lines already restored.
 `migrate` refuses a folder that already holds an entry named `archive_subdir`, which is reserved for the sweep.
 
 ## Rollback
@@ -225,6 +238,9 @@ The archive folder must be a real folder inside the unlocked image: the sweep re
 - **Not protected:** while unlocked, anything running as you can read the vault.
 - **Known limit of the sweep:** a process that opens `history.jsonl` after the `lsof` check and keeps it open across the rename (a window of milliseconds) loses what it appends afterwards. Lines written during the rename
   are lost if the vault image and the main disk are both full at that moment.
+- The sweep copies only the contents, mode and timestamps of backups and pastes. Resource forks and extended attributes are lost.
+- A paste that becomes shared during the history rewrite moves into the vault. When two vaults share a paste, only the vault that holds the file can restore it on its own.
+- By default, finvault sizes an image from the folder's current disk usage. Sparse files and folders that grow past the cap may [need a larger image](#when-a-folder-outgrows-its-image).
 - **Out of scope:** a process that can already write inside the unlocked vault can swap a folder in the sweep
   archive for a symlink while a file is being moved, and send that file outside the vault. Copies already elsewhere (cloud services, git remotes, email) are out of scope.
 

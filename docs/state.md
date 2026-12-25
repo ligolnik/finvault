@@ -96,11 +96,11 @@ over, rename the locked image aside and run `finvault init <name>` for a fresh i
 ## Sweep archive: `<archive folder>/<archive_subdir>/`
 
 Inside the configured `sweep.archive_folder`, so it is encrypted with that image.
-No component of this path, and none of the entries below, may be a symlink;
-the sweep refuses one rather than write outside the image. `verify` leaves this
-folder out of both the checksum list and the folder it checks.
+No component of this path, and none of the entries below, may be a symlink.
+The sweep and `restore-history` check the archive path before writing or trimming
+files. `verify` leaves this folder out of both the checksum list and the folder it checks.
 
-- `history.jsonl`: swept lines, byte-for-byte, appended without duplicates.
+- `history.jsonl`: swept lines, byte-for-byte, appended without duplicates. The sweep uses these lines to find pastes left behind by an interrupted move. A missing index is normal on first use. An unreadable index blocks the sweep.
 - `history-overflow.jsonl` (only after a failure): lines for other projects written during a history rewrite
   that could not go back into the shared history because its disk was full. `restore-history` merges them back.
 - `paste-cache/<hash>.txt`: paste files only vaulted lines referenced.

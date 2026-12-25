@@ -196,8 +196,8 @@ def trim_partial_line(path: str) -> int:
         os.close(fd)
 
 
-def ensure_dir_inside(path: str, root: str, mode: int = 0o700) -> None:
-    """Create ``path`` folder by folder below ``root``, never through a symlink.
+def ensure_dir_inside(path: str, root: str, mode: int = 0o700, *, create: bool = True) -> None:
+    """Check ``path`` folder by folder below ``root``, optionally creating missing folders.
 
     Every component between ``root`` and ``path`` must be a real folder, so
     nothing written under ``path`` can land outside ``root``.
@@ -218,6 +218,8 @@ def ensure_dir_inside(path: str, root: str, mode: int = 0o700) -> None:
         try:
             st = os.lstat(cur)
         except FileNotFoundError:
+            if not create:
+                return
             os.mkdir(cur, mode)
             st = os.lstat(cur)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):

@@ -1577,15 +1577,24 @@ class CliTest(VaultTestBase):
     def test_unreadable_history_reports_permissions_and_when_to_check_progress(self) -> None:
         cfg, _platform, deps = self.setup_vault()
         history = self.write("claude/history.jsonl", "", mode=0o000)
-        for command in ("sweep", "restore-history", "status"):
-            with self.subTest(command=command), mock.patch.object(cli, "load_config", return_value=cfg):
-                code, payload, err = self.run_cli([command], deps)
-                self.assertEqual(code, 1)
-                self.assertFalse(payload["ok"])
-                self.assertEqual(payload["path"], history)
-                self.assertIn(f"fix the permissions on {history}", str(payload["hint"]))
-                self.assertIn(str(payload["hint"]), err)
-                self.assertEqual("run finvault status" in err, command != "status")
+        with mock.patch.object(cli, "load_config", return_value=cfg):
+            code, payload, err = self.run_cli(["restore-history"], deps)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["path"], history)
+        self.assertIn(f"fix the permissions on {history}", str(payload["hint"]))
+        self.assertIn(str(payload["hint"]), err)
+        self.assertIn("run finvault status", err)
+        # The sweep plan reports an unreadable history as a problem rather than failing on it.
+        problem = f"can't read {history}. Fix its permissions, then lock again"
+        with mock.patch.object(cli, "load_config", return_value=cfg):
+            code, payload, _err = self.run_cli(["sweep"], deps)
+        self.assertEqual(code, 1)
+        self.assertIn(problem, payload["problems"])  # type: ignore[operator]
+        with mock.patch.object(cli, "load_config", return_value=cfg):
+            code, payload, _err = self.run_cli(["status"], deps)
+        self.assertEqual(code, 0)
+        self.assertIn(problem, payload["sweep_pending"]["problems"])  # type: ignore[index]
 
     def test_filesystem_error_without_a_filename_still_gives_a_next_step(self) -> None:
         with mock.patch.object(cli, "load_config", side_effect=OSError(errno.EIO, "Input/output error")):

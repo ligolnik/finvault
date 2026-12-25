@@ -62,7 +62,7 @@ def ensure_newline(line: bytes) -> bytes:
 def parse_line(line: bytes) -> dict[str, object] | None:
     try:
         obj = json.loads(line)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return None
     return as_dict(obj)
 
@@ -179,7 +179,7 @@ def _list(path: str) -> list[str] | None:
         return sorted(os.listdir(path))
     except FileNotFoundError:
         return []
-    except (PermissionError, NotADirectoryError):
+    except OSError:
         return None
 
 
@@ -204,23 +204,56 @@ class SweepPaths:
 
 
 def is_vaulted_line(line: bytes, roots: tuple[str, ...] | Callable[[str], bool]) -> bool:
-    obj = parse_line(line)
-    project = obj.get("project") if obj else None
-    if not isinstance(project, str) or not project:
-        return False
     matches = roots if callable(roots) else SweepPaths.capture(roots).matches
-    return matches(project)
+    return _vaulted_project(parse_line(line), matches)
+
+
+def _vaulted_project(obj: dict[str, object] | None, matches: Callable[[str], bool]) -> bool:
+    project = obj.get("project") if obj else None
+    return isinstance(project, str) and bool(project) and matches(project)
+
+
+def _mentions_vault(line: bytes, names: tuple[bytes, ...], matches: Callable[[str], bool]) -> bool:
+    if any(name in line for name in names):
+        return True
+    # A damaged prefix can hide an otherwise intact project field. Check aliases
+    # using the same identities as for a complete record, without logging the line.
+    raw = line.decode("utf-8", errors="replace")
+    for match in re.finditer(r'"project"\s*:\s*(?=")', raw):
+        try:
+            project, _ = json.JSONDecoder().raw_decode(raw, match.end())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(project, str) and matches(project):
+            return True
+    return False
+
+
+def _inspect_history(
+    lines: list[bytes], paths: SweepPaths, vault_paths: tuple[str, ...] = ()
+) -> tuple[list[bytes], list[bytes], list[str]]:
+    """Keep damaged records intact, but flag any that could hide a vault entry."""
+    # Resolve each distinct project only once per read, including unrelated projects.
+    matches = cache(paths.matches)
+    names = tuple(os.fsencode(name) for name in (*vault_paths, *(root.real for root in paths.roots)))
+    kept: list[bytes] = []
+    vaulted: list[bytes] = []
+    problems: list[str] = []
+    for number, line in enumerate(lines, 1):
+        obj = parse_line(line)
+        if obj is None and _mentions_vault(line, names, matches):
+            problems.append(
+                f"history.jsonl has a damaged line that mentions the vault (line {number}). "
+                "Repair that line, then lock again"
+            )
+        (vaulted if _vaulted_project(obj, matches) else kept).append(line)
+    return kept, vaulted, problems
 
 
 def split_history(lines: list[bytes], roots: tuple[str, ...] | SweepPaths) -> tuple[list[bytes], list[bytes]]:
-    """Return (kept, vaulted). Unparseable and blank lines are always kept."""
+    """Return (kept, vaulted), preserving even damaged lines for recovery."""
     paths = SweepPaths.capture(roots) if isinstance(roots, tuple) else roots
-    # Resolve each distinct project only once per read, including unrelated projects.
-    matches = cache(paths.matches)
-    kept: list[bytes] = []
-    vaulted: list[bytes] = []
-    for line in lines:
-        (vaulted if is_vaulted_line(line, matches) else kept).append(line)
+    kept, vaulted, _ = _inspect_history(lines, paths)
     return kept, vaulted
 
 
@@ -236,6 +269,7 @@ class SweepPlan:
     scratch: list[str] = field(default_factory=list[str])
     unreadable_projects: list[str] = field(default_factory=list[str])
     problems: list[str] = field(default_factory=list[str])
+    warnings: list[str] = field(default_factory=list[str])
     session_ids: set[str] = field(default_factory=set[str])
     paste_hashes: set[str] = field(default_factory=set[str])
 
@@ -257,16 +291,6 @@ class SweepPlan:
         return not self.problems
 
 
-def read_archived_lines(archive_dir: str | None) -> list[bytes]:
-    """History lines already in the vault's archive; [] when it is missing or locked."""
-    if archive_dir is None:
-        return []
-    try:
-        return read_lines(os.path.join(archive_dir, ARCHIVE_HISTORY))
-    except (PermissionError, NotADirectoryError):
-        return []
-
-
 def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_dir: str | None = None) -> SweepPlan:
     """Read the shared files and decide what a sweep would move. Changes nothing.
 
@@ -274,56 +298,80 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
     that earlier, interrupted sweeps did not finish moving.
     """
     paths = SweepPaths.capture(vault_paths)
-    stamp = file_stamp(settings.history)
-    plan = SweepPlan(history_path=settings.history, history_stamp=stamp, paths=paths)
-    if stamp is not None:
-        links = os.lstat(settings.history).st_nlink
-        if links > 1:
-            plan.problems.append(
-                f"{settings.history} has {links} hard links; another name for it would keep the swept lines"
-            )
-        with open(settings.history, "rb") as fh:
-            lines = split_lines(fh.read())
-        if file_stamp(settings.history) != stamp:
-            raise ConcurrentChangeError(settings.history)
-        plan.kept, plan.vaulted = split_history(lines, paths)
+    plan = SweepPlan(history_path=settings.history, history_stamp=None, paths=paths)
+    unreadable: list[str] = []
+    try:
+        plan.history_stamp = file_stamp(settings.history)
+        if plan.history_stamp is not None:
+            links = os.lstat(settings.history).st_nlink
+            if links > 1:
+                plan.problems.append(
+                    f"{settings.history} has {links} hard links; another name for it would keep the swept lines"
+                )
+            with open(settings.history, "rb") as fh:
+                lines = split_lines(fh.read())
+            if file_stamp(settings.history) != plan.history_stamp:
+                raise ConcurrentChangeError(settings.history)
+            plan.kept, plan.vaulted, damaged = _inspect_history(lines, paths, vault_paths)
+            plan.problems.extend(damaged)
+    except OSError:
+        unreadable.append(settings.history)
     plan.problems.extend(
         f"{leftover} was left by an interrupted rewrite and may hold vault history; check it, then delete it"
-        for leftover in _leftover_rewrites(settings.history)
+        for leftover in _leftover_rewrites(settings.history, unreadable)
     )
     plan.problems.extend(
         f"{leftover} was left by an interrupted paste restore and holds a vault paste; check it, then delete it"
-        for leftover in _leftover_temps(settings.paste_cache, ".finvault-")
+        for leftover in _leftover_temps(settings.paste_cache, ".finvault-", unreadable)
     )
-    archived = read_archived_lines(archive_dir)
+    plan.problems.extend(f"can't read {folder}. Fix its permissions, then lock again" for folder in unreadable)
+    archived: list[bytes] = []
+    if archive_dir is not None:
+        index = os.path.join(archive_dir, ARCHIVE_HISTORY)
+        try:
+            archived = read_lines(index)
+        except OSError:
+            plan.problems.append(f"can't read the sweep archive {index}; fix its permissions, then lock")
     wanted = pastes_to_move(plan.kept, plan.vaulted + archived)
     # Every paste the vault's lines name, shared or not: traces_left drops the
     # ones still shared when it runs, since sharing can end during the close.
     for vault_line in plan.vaulted + archived:
         plan.paste_hashes |= paste_hashes(vault_line)
-    if wanted and _list(settings.paste_cache) is None:
-        plan.problems.append(f"can't read {settings.paste_cache}")
-    for h in sorted(wanted):
-        paste = os.path.join(settings.paste_cache, f"{h}.txt")
-        if os.path.isfile(paste):
-            plan.pastes.append(h)
-            plan.problems.extend(_hard_link_problems(paste))
+    if settings.paste_cache not in unreadable:
+        for h in sorted(wanted):
+            paste = os.path.join(settings.paste_cache, f"{h}.txt")
+            try:
+                mode = os.lstat(paste).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                plan.problems.append(f"can't check {paste}. Fix its permissions, then lock again")
+                continue
+            if stat.S_ISLNK(mode):
+                plan.problems.append(f"{paste} is a symlink; replace it with the file it points to, or remove it")
+            elif stat.S_ISREG(mode):
+                plan.pastes.append(h)
+                plan.problems.extend(_hard_link_problems(paste))
 
     session_ids: set[str] = set()
-    projects = SweepRoot.capture(settings.projects_dir)
-    for root, identity in zip(vault_paths, paths.roots, strict=True):
-        if under_sweep_roots(settings.projects_dir, (identity,)):
-            # The whole projects folder is in the vault: every session there is a vault session.
-            session_ids |= _all_project_sessions(settings.projects_dir, plan)
-            continue
-        if not under_sweep_roots(root, (projects,)):
-            continue
-        names = _list(root)
-        if names is None:
-            plan.unreadable_projects.append(root)
-            plan.problems.append(f"can't read {root}, so its sessions' file-history can't be found")
-            continue
-        session_ids |= session_ids_from_names(names)
+    try:
+        projects = SweepRoot.capture(settings.projects_dir)
+        for root, identity in zip(vault_paths, paths.roots, strict=True):
+            if under_sweep_roots(settings.projects_dir, (identity,)):
+                # The whole projects folder is in the vault: every session there is a vault session.
+                session_ids |= _all_project_sessions(settings.projects_dir, plan)
+                continue
+            if not under_sweep_roots(root, (projects,)):
+                continue
+            names = _list(root)
+            if names is None:
+                plan.unreadable_projects.append(root)
+                plan.problems.append(f"can't read {root}, so its sessions' file-history can't be found")
+                continue
+            session_ids |= session_ids_from_names(names)
+    except FinvaultError as exc:
+        # A failed identity lookup must not hide earlier failures to read shared files.
+        plan.problems.append(str(exc))
     plan.session_ids = session_ids
     fh_names = _list(settings.file_history)
     if fh_names is None:
@@ -339,12 +387,10 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
                 for f in files:
                     plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
 
-    scratch_names = _list(settings.scratch_root)
-    if scratch_names is None:
-        plan.problems.append(f"can't read {settings.scratch_root}")
-    plan.scratch = [
-        os.path.join(settings.scratch_root, n) for n in scratch_matches(scratch_names or [], settings.scratch_globs)
-    ]
+    try:
+        plan.scratch = _scratch_folders(settings, plan.warnings)
+    except FinvaultError as exc:
+        plan.problems.append(str(exc))
     return plan
 
 
@@ -383,14 +429,18 @@ def _hard_link_problems(path: str) -> list[str]:
     return []
 
 
-def _leftover_temps(folder: str, prefix: str) -> list[str]:
+def _leftover_temps(folder: str, prefix: str, unreadable: list[str]) -> list[str]:
     """Temp files named ``<prefix>*.tmp`` that a killed finvault left in ``folder``."""
-    return [os.path.join(folder, n) for n in _list(folder) or [] if n.startswith(prefix) and n.endswith(".tmp")]
+    names = _list(folder)
+    if names is None:
+        unreadable.append(folder)
+        return []
+    return [os.path.join(folder, n) for n in names if n.startswith(prefix) and n.endswith(".tmp")]
 
 
-def _leftover_rewrites(history: str) -> list[str]:
+def _leftover_rewrites(history: str, unreadable: list[str]) -> list[str]:
     """Temp files a killed history rewrite left beside ``history`` (named by ``write_temp_beside``)."""
-    return _leftover_temps(os.path.dirname(history) or ".", f".{os.path.basename(history)}.")
+    return _leftover_temps(os.path.dirname(history) or ".", f".{os.path.basename(history)}.", unreadable)
 
 
 def vaulted_history_lines(settings: SweepSettings, vault_paths: tuple[str, ...]) -> int:
@@ -417,28 +467,17 @@ def traces_left(
     if before_close is not None:
         paths.roots += before_close.roots
         paths.projects.update(before_close.projects)
+    unreadable: list[str] = []
     try:
         lines = read_lines(settings.history)
-    except PermissionError:
-        if not under_sweep_roots(settings.history, current):
-            raise FinvaultError(
-                f"can't read {settings.history} after closing the vault",
-                "check its permissions, then unlock and lock again",
-            ) from None
+    except OSError:
+        unreadable.append(settings.history)
         lines = []
-    kept, vaulted = split_history(lines, paths)
+    kept, vaulted, problems = _inspect_history(lines, paths, vault_paths)
+    if problems:
+        out["problems"] = problems
     if vaulted:
         out["history_lines"] = len(vaulted)
-    unreadable: list[str] = []
-
-    def cant_check(folder: str) -> bool:
-        # A folder that can't be listed hides what is in it, so it is never taken
-        # as empty, unless it is itself inside the vault (a closed, mode-000 image).
-        return _list(folder) is None and not under_sweep_roots(folder, current)
-
-    for folder in (settings.paste_cache, os.path.dirname(settings.history) or "."):
-        if cant_check(folder):
-            unreadable.append(folder)
     # A paste another project's lines still use is shared, not a vault trace (as in pastes_to_move).
     shared: set[str] = set()
     for line in kept:
@@ -447,24 +486,35 @@ def traces_left(
     pastes = sorted(h for h in hashes if os.path.lexists(os.path.join(settings.paste_cache, f"{h}.txt")))
     if pastes:
         out["paste_files"] = pastes
-    leftovers = _leftover_rewrites(settings.history) + _leftover_temps(settings.paste_cache, ".finvault-")
+    leftovers = _leftover_rewrites(settings.history, unreadable)
+    leftovers += _leftover_temps(settings.paste_cache, ".finvault-", unreadable)
     if leftovers:
         out["leftover_temps"] = leftovers
     fh_names = _list(settings.file_history)
-    if cant_check(settings.file_history):
+    if fh_names is None:
         unreadable.append(settings.file_history)
     backups = file_history_to_move(fh_names or [], session_ids)
     if backups:
         out["file_history_folders"] = backups
-    scratch_names = _list(settings.scratch_root)
-    if cant_check(settings.scratch_root):
+    try:
+        scratch = _scratch_folders(settings)
+    except FinvaultError:
         unreadable.append(settings.scratch_root)
-    scratch = scratch_matches(scratch_names or [], settings.scratch_globs)
-    if scratch:
-        out["scratch_folders"] = [os.path.join(settings.scratch_root, n) for n in scratch]
-    if unreadable:
-        # Can't tell what is there, so this is not a clean lock either.
-        out["unreadable"] = unreadable
+    else:
+        if scratch:
+            out["scratch_folders"] = scratch
+    # Folders inside a closed, mode-000 image are expected to be unreadable.
+    outside: list[str] = []
+    for folder in unreadable:
+        try:
+            if under_sweep_roots(folder, current):
+                continue
+        except FinvaultError:
+            # An inaccessible ancestor can also prevent checking the folder's identity.
+            pass
+        outside.append(folder)
+    if outside:
+        out["unreadable"] = outside
     return out
 
 
@@ -545,7 +595,7 @@ def _symlink_in(link: str, dst: str) -> str:
             target = _free_name(dst)
 
 
-def move_file(src: str, dst: str, root: str) -> str:
+def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True) -> str:
     """Move one file into the vault below ``root``; an existing different file is kept beside it.
 
     The copy is written to a new private file and linked in, so an entry put
@@ -555,6 +605,8 @@ def move_file(src: str, dst: str, root: str) -> str:
     folder = os.path.dirname(dst)
     ensure_dir_inside(folder, root, DIR_MODE)
     before = os.lstat(src)
+    if not allow_symlink and stat.S_ISLNK(before.st_mode):
+        raise FinvaultError(f"{src} is a symlink", "replace it with the file it points to, or remove it")
     problems = _hard_link_problems(src)
     if problems:
         raise FinvaultError(problems[0], "remove the other names for the file, then run the command again")
@@ -601,14 +653,59 @@ def move_tree(src: str, dst: str, root: str) -> int:
     return moved
 
 
+def _open_scratch_root(root: str) -> int | None:
+    """Pin the real root so a later rename can't redirect a listing or deletion."""
+    try:
+        return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if os.path.islink(root):
+            raise FinvaultError(f"scratch_root {root} is a symlink", "set scratch_root to a real folder") from exc
+        raise FinvaultError(f"can't read {root}", "check scratch_root and its permissions, then lock again") from exc
+
+
+def _scratch_folders(settings: SweepSettings, warnings: list[str] | None = None) -> list[str]:
+    root = settings.scratch_root
+    fd = _open_scratch_root(root)
+    if fd is None:
+        return []
+    folders: list[str] = []
+    try:
+        for name in scratch_matches(os.listdir(fd), settings.scratch_globs):
+            path = os.path.join(root, name)
+            mode = os.lstat(name, dir_fd=fd).st_mode
+            if stat.S_ISDIR(mode):
+                folders.append(path)
+            elif warnings is not None:
+                reason = "is a symlink" if stat.S_ISLNK(mode) else "is not a directory"
+                warnings.append(f"leaving {path} alone because it {reason}")
+    except OSError as exc:
+        raise FinvaultError(f"can't check {root}", "check its permissions, then lock again") from exc
+    finally:
+        os.close(fd)
+    return folders
+
+
 def _delete_scratch(path: str, scratch_root: str) -> None:
     if os.path.dirname(path) != os.path.normpath(scratch_root):
-        raise FinvaultError(f"refusing to delete {path}: not directly under {scratch_root}")
-    st = os.lstat(path)
-    if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(path)
-    else:
-        os.unlink(path)
+        raise FinvaultError(f"refusing to delete {path} outside {scratch_root}", "check scratch_root, then lock again")
+    fd = _open_scratch_root(scratch_root)
+    if fd is None:
+        return
+    name = os.path.basename(path)
+    try:
+        try:
+            mode = os.lstat(name, dir_fd=fd).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(mode):
+            raise ConcurrentChangeError(path)
+        shutil.rmtree(name, dir_fd=fd)
+    except OSError as exc:
+        raise FinvaultError(f"can't remove {path}", "check its contents and permissions, then lock again") from exc
+    finally:
+        os.close(fd)
 
 
 def _read_tail(fd: int, offset: int) -> bytes:
@@ -617,16 +714,6 @@ def _read_tail(fd: int, offset: int) -> bytes:
         chunks.append(chunk)
         offset += len(chunk)
     return b"".join(chunks)
-
-
-def _append_history(path: str, data: bytes, mode: int) -> None:
-    """Keep the destination for the CLI when a write or fsync reports only a file descriptor error."""
-    try:
-        append_fsync(path, data, mode)
-    except OSError as exc:
-        if exc.filename is None:
-            exc.filename = path
-        raise
 
 
 def _commit_history(
@@ -698,6 +785,35 @@ def _commit_history(
     return len(late)
 
 
+def _append_history(path: str, data: bytes, mode: int) -> None:
+    """Append, roll back a short append to an existing file, and name the file in any error.
+
+    The rollback keeps the next prompt on its own line. The file name lets the CLI
+    say which file a write or fsync failed on, even when the error names only a descriptor.
+    """
+    try:
+        fd: int | None = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = None  # first write: append_fsync creates it, and there's nothing to roll back to
+    try:
+        start = os.fstat(fd).st_size if fd is not None else 0
+        try:
+            append_fsync(path, data, mode)
+        except OSError as exc:
+            if exc.filename is None:
+                exc.filename = path
+            # Never trim a pre-existing tail or a different writer's later record.
+            if fd is not None:
+                tail = _read_tail(fd, start)
+                if 0 < len(tail) < len(data) and data.startswith(tail) and os.fstat(fd).st_size == start + len(tail):
+                    os.ftruncate(fd, start)
+                    os.fsync(fd)
+            raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _save_late_lines(path: str, mode: int, archive_file: str, kept: list[bytes], vaulted: list[bytes]) -> list[OSError]:
     """Write late lines where they belong, each destination tried on its own.
 
@@ -738,6 +854,26 @@ def read_lines(path: str) -> list[bytes]:
         return []
 
 
+def _ensure_archive(archive_dir: str, vault_root: str, *, create: bool) -> None:
+    try:
+        ensure_dir_inside(archive_dir, vault_root, DIR_MODE, create=create)
+        for name in (ARCHIVE_HISTORY, ARCHIVE_PASTE_CACHE, ARCHIVE_FILE_HISTORY, ARCHIVE_OVERFLOW):
+            entry = os.path.join(archive_dir, name)
+            try:
+                mode = os.lstat(entry).st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(mode):
+                raise FinvaultError(
+                    f"{entry} is a symlink",
+                    "finvault keeps swept data only inside the vault; move it away and run the command again",
+                )
+    except OSError as exc:
+        raise FinvaultError(
+            f"can't check the sweep archive {archive_dir}", "check its permissions, then run the command again"
+        ) from exc
+
+
 def apply_sweep(
     plan: SweepPlan, settings: SweepSettings, archive_dir: str, vault_root: str, vault_paths: tuple[str, ...]
 ) -> dict[str, object]:
@@ -757,14 +893,7 @@ def apply_sweep(
     report = dict(plan.counts())
     if plan.is_empty():
         return report
-    ensure_dir_inside(archive_dir, vault_root, DIR_MODE)
-    for name in (ARCHIVE_HISTORY, ARCHIVE_PASTE_CACHE, ARCHIVE_FILE_HISTORY, ARCHIVE_OVERFLOW):
-        entry = os.path.join(archive_dir, name)
-        if os.path.islink(entry):
-            raise FinvaultError(
-                f"{entry} is a symlink",
-                "finvault keeps swept data only inside the vault; move it away and run the command again",
-            )
+    _ensure_archive(archive_dir, vault_root, create=True)
     archive_file = os.path.join(archive_dir, ARCHIVE_HISTORY)
     trimmed = trim_partial_line(archive_file)
     if trimmed:
@@ -784,7 +913,7 @@ def apply_sweep(
     for h in plan.pastes:
         src = os.path.join(settings.paste_cache, f"{h}.txt")
         if os.path.lexists(src):
-            move_file(src, os.path.join(archive_dir, ARCHIVE_PASTE_CACHE, f"{h}.txt"), vault_root)
+            move_file(src, os.path.join(archive_dir, ARCHIVE_PASTE_CACHE, f"{h}.txt"), vault_root, allow_symlink=False)
     for sid in plan.file_history:
         move_tree(
             os.path.join(settings.file_history, sid),
@@ -792,13 +921,13 @@ def apply_sweep(
             vault_root,
         )
     for path in plan.scratch:
-        if os.path.lexists(path):
-            _delete_scratch(path, settings.scratch_root)
+        _delete_scratch(path, settings.scratch_root)
     return report
 
 
-def restore_history(settings: SweepSettings, archive_dir: str) -> dict[str, object]:
+def restore_history(settings: SweepSettings, archive_dir: str, vault_root: str) -> dict[str, object]:
     """Merge archived history lines back and copy back missing paste files."""
+    _ensure_archive(archive_dir, vault_root, create=False)
     archive_file = os.path.join(archive_dir, ARCHIVE_HISTORY)
     overflow = os.path.join(archive_dir, ARCHIVE_OVERFLOW)
     trim_partial_line(archive_file)
@@ -823,7 +952,14 @@ def restore_history(settings: SweepSettings, archive_dir: str) -> dict[str, obje
     pastes_restored = 0
     conflicts: list[str] = []
     paste_src = os.path.join(archive_dir, ARCHIVE_PASTE_CACHE)
-    for name in _list(paste_src) or []:
+    names = _list(paste_src)
+    if names is None:
+        unit = "line" if added == 1 else "lines"
+        raise FinvaultError(
+            f"can't read {paste_src}; restored {added} {unit} but no pastes.",
+            "Fix its permissions and run restore-history again.",
+        )
+    for name in names:
         src = os.path.join(paste_src, name)
         dst = os.path.join(settings.paste_cache, name)
         if not name.endswith(".txt") or not os.path.isfile(src) or os.path.islink(src):

@@ -267,7 +267,7 @@ class SweepFilesTest(TempDirTest):
         report = sw.apply_sweep(sw.plan_sweep(s, roots, archive), s, archive, roots[0], roots)
         self.assertEqual(report["archive_partial_bytes_trimmed"], 19)
         self.assertEqual(Path(archive, "history.jsonl").read_bytes(), lines[1] + lines[2])
-        sw.restore_history(s, archive)
+        sw.restore_history(s, archive, roots[0])
         self.assertEqual(sorted(sw.read_lines(s.history)), sorted(lines))
 
     def test_late_lines_are_saved_when_the_folder_sync_fails(self) -> None:
@@ -295,11 +295,13 @@ class SweepFilesTest(TempDirTest):
         s, roots, lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")
         sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
-        report = sw.restore_history(s, archive)
+        report = sw.restore_history(s, archive, roots[0])
         self.assertEqual(report, {"history_lines_restored": 2, "paste_files_restored": 1})
         restored = Path(s.history).read_bytes()
         self.assertEqual(sorted(sw.split_lines(restored)), sorted(lines))
-        self.assertEqual(sw.restore_history(s, archive), {"history_lines_restored": 0, "paste_files_restored": 0})
+        self.assertEqual(
+            sw.restore_history(s, archive, roots[0]), {"history_lines_restored": 0, "paste_files_restored": 0}
+        )
 
     def test_line_appended_while_the_archive_is_written_is_not_lost(self) -> None:
         s, roots, lines = self.build()
@@ -522,7 +524,7 @@ class SweepFilesTest(TempDirTest):
         ):
             sw.apply_sweep(sw.plan_sweep(s, roots, archive), s, archive, roots[0], roots)
         self.assertEqual(sw.read_lines(os.path.join(archive, sw.ARCHIVE_OVERFLOW)), [late])
-        sw.restore_history(s, archive)
+        sw.restore_history(s, archive, roots[0])
         self.assertIn(late, sw.read_lines(s.history))
 
     def test_traces_left_finds_vault_pastes_and_leftover_temps(self) -> None:
@@ -610,7 +612,7 @@ class SweepFilesTest(TempDirTest):
             mock.patch("finvault.pathutil.os.fsync", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
-            sw.restore_history(s, archive)
+            sw.restore_history(s, archive, roots[0])
         self.assertEqual(list(Path(s.history).parent.glob(".history.jsonl.*.tmp")), [])
 
     def test_a_leftover_rewrite_temp_makes_the_plan_incomplete(self) -> None:
@@ -631,13 +633,13 @@ class SweepFilesTest(TempDirTest):
             raise OSError(28, "No space left on device")
 
         with mock.patch.object(sw.shutil, "copyfileobj", side_effect=full), self.assertRaises(OSError):
-            sw.restore_history(s, archive)
+            sw.restore_history(s, archive, roots[0])
         self.assertFalse(os.path.exists(os.path.join(s.paste_cache, "vault01.txt")))
         self.assertIs(sw.shutil.copyfileobj, real_copy)
-        self.assertEqual(sw.restore_history(s, archive)["paste_files_restored"], 1)
+        self.assertEqual(sw.restore_history(s, archive, roots[0])["paste_files_restored"], 1)
         self.assertEqual(Path(s.paste_cache, "vault01.txt").read_text(), "vault paste")
         Path(s.paste_cache, "vault01.txt").write_text("vau")
-        report = sw.restore_history(s, archive)
+        report = sw.restore_history(s, archive, roots[0])
         self.assertEqual(report["paste_files_differing"], [os.path.join(s.paste_cache, "vault01.txt")])
 
     def test_move_file_keeps_the_source_when_the_existing_copy_changes(self) -> None:

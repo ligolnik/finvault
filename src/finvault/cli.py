@@ -7,6 +7,7 @@ Plain text on stdout when it is a terminal, JSON when it is piped or captured
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
@@ -20,11 +21,8 @@ from functools import partial
 from finvault import __version__, render, vault
 from finvault.config import DEFAULT_CONFIG, load_config
 from finvault.errors import EXIT_OK, FinvaultError
+from finvault.errors import warn as _warn
 from finvault.platform import MacPlatform
-
-
-def _warn(message: str) -> None:
-    print(f"finvault: warning: {render.clean(message)}", file=sys.stderr)
 
 
 def _prompt(prompt: str, command: str) -> str:
@@ -161,17 +159,33 @@ def dispatch(args: argparse.Namespace, deps: vault.Deps) -> vault.Outcome:
             raise FinvaultError(f"unknown command {args.command}", "run finvault --help")
 
 
+def _filesystem_error(exc: OSError, command: str) -> FinvaultError:
+    filename = exc.filename or exc.filename2
+    path = os.fsdecode(filename) if filename is not None else None
+    if exc.errno == errno.ENOSPC:
+        volume = f"the volume containing {path}" if path else "the affected volume"
+        hint = f"free up disk space on {volume}"
+    elif exc.errno in (errno.EACCES, errno.EPERM):
+        hint = f"fix the permissions on {path or 'the affected file or folder'}"
+    else:
+        hint = f"check {path or 'the affected file or folder'} and try again"
+    if command in ("lock", "sweep", "restore-history"):
+        hint += ". Since part of the work may have finished, run finvault status to see what's left"
+    return FinvaultError(str(exc), hint, details={"path": path} if path else None)
+
+
 def main(argv: list[str] | None = None, deps: vault.Deps | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         outcome = dispatch(args, deps or default_deps(args.command))
-    except FinvaultError as exc:
-        print(f"finvault: error: {render.clean(exc.message)}", file=sys.stderr)
-        if exc.hint:
-            print(f"finvault: what to do: {render.clean(exc.hint)}", file=sys.stderr)
-        payload = {"ok": False, "command": args.command, "error": exc.message, "hint": exc.hint, **exc.details}
+    except (FinvaultError, OSError) as exc:
+        error = _filesystem_error(exc, args.command) if isinstance(exc, OSError) else exc
+        print(f"finvault: error: {render.clean(error.message)}", file=sys.stderr)
+        if error.hint:
+            print(f"finvault: what to do: {render.clean(error.hint)}", file=sys.stderr)
+        payload = {"ok": False, "command": args.command, "error": error.message, "hint": error.hint, **error.details}
         _emit(payload, args.output)
-        return exc.exit_code
+        return error.exit_code
     payload = {"ok": outcome.exit_code == EXIT_OK, "command": args.command, **outcome.data}
     _emit(payload, args.output)
     return outcome.exit_code

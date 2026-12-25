@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from finvault import cli, render
@@ -225,11 +226,14 @@ class RenderTest(unittest.TestCase):
                 "files": 12,
                 "folders": ["docs", "notes"],
                 "archive": f"{HOME}/.finvault/archive/plain.dmg",
-                "next": "delete the .plain folders",
+                "next": "delete these .plain folders once you are sure: '/one/Docs.plain', '/two/Notes.plain'",
             }
         )
         self.assertIn("Archived 12 files from docs, notes", archive)
         self.assertIn("~/.finvault/archive/plain.dmg", archive)
+        self.assertIn(
+            "Next: delete these .plain folders once you are sure: '/one/Docs.plain', '/two/Notes.plain'", archive
+        )
 
     def test_verify_sweep_and_restore(self) -> None:
         verify = text(
@@ -406,6 +410,21 @@ class OutputModeTest(unittest.TestCase):
 
 
 class TerminalSafetyTest(unittest.TestCase):
+    def test_filesystem_error_shows_the_path_and_escapes_diagnostics(self) -> None:
+        path = f"{HOME}/docs\x1b[2J\rFORGED"
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(cli, "load_config", side_effect=PermissionError(errno.EPERM, "Not permitted", path)),
+            mock.patch("os.path.expanduser", return_value=HOME),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(["status", "--text"], deps=mock.Mock()), 1)
+        self.assertIn("~/docs\\x1b[2J\\x0dFORGED", out.getvalue())
+        self.assertIn(f"fix the permissions on {HOME}/docs\\x1b[2J\\x0dFORGED", err.getvalue())
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertNotIn("\r", err.getvalue())
+
     def test_control_and_bidi_characters_in_outside_data_are_escaped(self) -> None:
         hostile = "/tmp/a\x1b[2J\x1b[HFORGED\rLocked: all\nWarning: none\u202egnp.exe\x9b"
         out = text(

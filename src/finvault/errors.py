@@ -1,6 +1,10 @@
-"""Error type and exit codes shared by every finvault command."""
+"""Diagnostics and exit codes shared by every finvault command."""
 
 from __future__ import annotations
+
+import sys
+
+from finvault import render
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -8,6 +12,10 @@ EXIT_USAGE = 2
 EXIT_BUSY = 3
 EXIT_MISMATCH = 4
 EXIT_CONCURRENT_CHANGE = 5
+
+
+def warn(message: str) -> None:
+    print(f"finvault: warning: {render.clean(message)}", file=sys.stderr)
 
 
 class FinvaultError(Exception):

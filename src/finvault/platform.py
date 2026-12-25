@@ -10,12 +10,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from finvault.errors import EXIT_BUSY, FinvaultError
+from finvault.errors import EXIT_BUSY, FinvaultError, warn
 from finvault.jsonutil import as_dict, as_list
 from finvault.manifest import VOLUME_ENTRIES
 
@@ -364,15 +363,15 @@ class MacPlatform:
         try:
             proc = subprocess.run([self.hc_command, "ls", "--json"], capture_output=True, check=False)
         except FileNotFoundError:
-            print(f"warning: {self.hc_command} not found; can't list terminals", file=sys.stderr)
+            warn(f"{self.hc_command} not found; can't list terminals")
             return None
         if proc.returncode != 0:
-            print(f"warning: hc ls failed: {proc.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+            warn(f"hc ls failed: {proc.stderr.decode(errors='replace').strip()}")
             return None
         try:
             terms = parse_hc_ls(json.loads(proc.stdout))
         except json.JSONDecodeError:
-            print("warning: hc ls --json printed something other than JSON", file=sys.stderr)
+            warn("hc ls --json printed something other than JSON")
             return None
         return [self._with_pids(t) for t in terms]
 
@@ -380,12 +379,12 @@ class MacPlatform:
         """Add pids (and the current folder) from ``hc get``; hc ls has neither."""
         proc = subprocess.run([self.hc_command, "get", t.address, "--json"], capture_output=True, check=False)
         if proc.returncode != 0:
-            print(f"warning: hc get {t.address} failed; it may have just ended", file=sys.stderr)
+            warn(f"hc get {t.address} failed; it may have just ended")
             return t
         try:
             pids, cwd = parse_hc_get(json.loads(proc.stdout))
         except json.JSONDecodeError:
-            print(f"warning: hc get {t.address} --json printed something other than JSON", file=sys.stderr)
+            warn(f"hc get {t.address} --json printed something other than JSON")
             return t
         return Terminal(t.address, cwd or t.cwd, t.agent, t.where, pids)
 

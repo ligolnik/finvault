@@ -589,10 +589,25 @@ def _lock_closed_vault(cfg: Config, deps: Deps, *, skip_sweep: bool) -> Outcome:
         outside = sw.traces_left(cfg.sweep, cfg.vault_paths(), set(), set())
         if outside:
             data["traces_outside"] = outside
-            deps.warn(
-                f"vault traces are outside the vault ({', '.join(sorted(outside))}); unlock, then lock to sweep them"
-            )
+            deps.warn(f"vault traces are outside the vault ({', '.join(sorted(outside))}); {_sweep_hint(cfg)}")
     return Outcome(data, EXIT_FAILURE if outside or not_locked else EXIT_OK)
+
+
+def _sweep_hint(cfg: Config) -> str:
+    """The next step for vault traces found outside while every image is closed.
+
+    Unlocking sweeps nothing until the sweep archive folder has an image, so a
+    vault set up but never migrated is told to create that one first.
+    """
+    if cfg.sweep is not None:
+        archive = cfg.folder(cfg.sweep.archive_folder)
+        if not os.path.isdir(cfg.image_path(archive)):
+            name = archive.name
+            return (
+                f"{name}, the folder the sweep moves them into, has no image yet; "
+                f"run finvault init {name} and finvault migrate {name}, then finvault lock"
+            )
+    return "unlock, then lock to sweep them"
 
 
 def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> list[str]:
@@ -827,7 +842,7 @@ def status(cfg: Config, deps: Deps) -> Outcome:
         except ConcurrentChangeError:
             pending = {"error": "history changed while reading; run status again"}
         if not att and pending.get("history_lines"):
-            warnings.append("vault history lines are waiting outside the vault; unlock, then lock to sweep them")
+            warnings.append(f"vault history lines are waiting outside the vault; {_sweep_hint(cfg)}")
     data: dict[str, object] = {
         "folders": folders,
         "terminals": _term_report(_busy_terminals(deps, _open_in_vault(deps, att))),

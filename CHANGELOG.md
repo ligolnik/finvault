@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.15 — 2026-12-24
+
+### Fixed
+
+- On a vault set up but not yet migrated, `status` and `lock` said to "unlock, then lock" to sweep the vault's history lines, which does nothing while no image exists. When the sweep's archive folder has no image, the hint now names that folder and says to run `finvault init` and `finvault migrate` on it, then `finvault lock`. Text output from `lock` no longer repeats the hint in its `traces_outside` heading; the warning on stderr carries it.
+
 ## 0.1.14 — 2026-11-17
 
 ### Fixed

@@ -615,6 +615,45 @@ class LockUnlockTest(VaultTestBase):
         self.assertEqual(out.data["traces_outside"], {"history_lines": 1})
         self.assertEqual(vault.lock(cfg, deps, skip_sweep=True).exit_code, 0)
 
+    def _vault_history_line(self, cfg: Config) -> None:
+        entry: dict[str, object] = {
+            "display": "x",
+            "pastedContents": {},
+            "timestamp": 2,
+            "project": cfg.folder("docs").path,
+        }
+        self.write("claude/history.jsonl", json.dumps(entry) + "\n")
+
+    def test_a_vault_never_migrated_is_told_to_init_the_archive_folder(self) -> None:
+        cfg = self.vault_config()
+        self._vault_history_line(cfg)
+        warned: list[str] = []
+        deps = replace(fake_deps(FakePlatform()), warn=warned.append)
+        hint = "run finvault init docs and finvault migrate docs, then finvault lock"
+        st = vault.status(cfg, deps)
+        self.assertEqual(len(st.data["warnings"]), 1)  # type: ignore[arg-type]
+        self.assertIn(hint, st.data["warnings"][0])  # type: ignore[index]
+        self.assertNotIn("unlock", st.data["warnings"][0])  # type: ignore[index]
+        out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
+        self.assertEqual(out.data["traces_outside"], {"history_lines": 1})
+        self.assertEqual(len(warned), 1)
+        self.assertIn(hint, warned[0])
+
+    def test_a_closed_vault_with_an_archive_image_is_told_to_unlock(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        self._vault_history_line(cfg)
+        warned: list[str] = []
+        deps = replace(deps, warn=warned.append)
+        st = vault.status(cfg, deps)
+        self.assertEqual(
+            st.data["warnings"], ["vault history lines are waiting outside the vault; unlock, then lock to sweep them"]
+        )
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 1)
+        self.assertEqual(len(warned), 1)
+        self.assertTrue(warned[0].endswith("; unlock, then lock to sweep them"))
+
     def test_lock_on_a_closed_vault_reports_a_folder_not_at_000(self) -> None:
         cfg, _platform, deps = self.setup_vault()
         vault.lock(cfg, deps)

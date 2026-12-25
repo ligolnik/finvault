@@ -54,7 +54,7 @@ class FakePlatform:
     """Simulates hdiutil by moving an image's content in and out of its mountpoint.
 
     An image is a folder holding ``passphrase`` and a ``content`` folder. Attaching
-    moves ``content``'s entries into the mountpoint; detaching moves them back.
+    hides the whole mountpoint, including anything already in it, until detach.
     """
 
     def __init__(self) -> None:
@@ -107,10 +107,13 @@ class FakePlatform:
             if not self._check_pw(image, passphrase):
                 raise FinvaultError(f"unlocking {image}: wrong passphrase")
             content = self._content(image)
-        if os.listdir(mountpoint):
-            raise FinvaultError(f"unlocking {image} failed: mountpoint not empty")
-        for name in os.listdir(content):
-            os.rename(os.path.join(content, name), os.path.join(mountpoint, name))
+        covered = os.path.join(os.path.dirname(content), "covered")
+        # Unlike a real mount, renaming a directory can require write access to it.
+        mode = os.stat(mountpoint).st_mode & 0o7777
+        os.chmod(mountpoint, 0o700)
+        os.rename(mountpoint, covered)
+        os.chmod(covered, mode)
+        os.rename(content, mountpoint)
         self.mounts[real] = mountpoint
         self.devices[real] = f"/dev/disk{self._next_disk}"
         self._next_disk += 1
@@ -122,8 +125,12 @@ class FakePlatform:
                 mp = self.mounts.pop(img)
                 del self.devices[img]
                 content = self._content(img + ".d" if os.path.isfile(img) else img)
-                for name in os.listdir(mp):
-                    os.rename(os.path.join(mp, name), os.path.join(content, name))
+                covered = os.path.join(os.path.dirname(content), "covered")
+                os.rename(mp, content)
+                mode = os.stat(covered).st_mode & 0o7777
+                os.chmod(covered, 0o700)
+                os.rename(covered, mp)
+                os.chmod(mp, mode)
                 return
         raise FinvaultError(f"closing {device} failed: no such device")
 

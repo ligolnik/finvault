@@ -342,7 +342,11 @@ class MacPlatform:
             argv += ["-srcfolder", src]
         argv.append(out)
         proc = self._run(argv, stdin=_stdin_pass(passphrase))
-        self._check(proc, f"creating archive {out}", "check free disk space in the state folder")
+        self._check(
+            proc,
+            f"creating archive {out}",
+            "check permissions and locked files in the .plain folders and free space in the state folder",
+        )
 
     def rsync(self, src: str, dst: str, *, delete: bool = False) -> None:
         argv = ["rsync", "-aE"]
@@ -351,7 +355,13 @@ class MacPlatform:
             argv += ["--delete", "--ignore-times"]
             argv += [f"--exclude=/{name}" for name in sorted(VOLUME_ENTRIES)]
         proc = self._run([*argv, src.rstrip("/") + "/", dst.rstrip("/") + "/"])
-        self._check(proc, f"copying {src}", "check the image has room (raise size in the config and init again)")
+        hint = "check the files and permissions reported by rsync, then retry migration"
+        if b"No space left on device" in proc.stderr:
+            hint = (
+                "check free disk space. If the image is full, rename the closed image aside, "
+                "raise size in the config, then run finvault init and finvault migrate for this folder"
+            )
+        self._check(proc, f"copying {src}", hint)
 
     def open_files(self, path: str, *, recursive: bool = False) -> list[Process]:
         """Processes with files open on ``path``'s volume (a mountpoint) or under it (``recursive``)."""

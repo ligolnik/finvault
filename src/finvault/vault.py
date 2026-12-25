@@ -19,6 +19,7 @@ from datetime import datetime
 from functools import wraps
 from typing import Concatenate, ParamSpec
 
+from finvault import macattrs
 from finvault import manifest as mf
 from finvault import sweep as sw
 from finvault.config import Config, Folder
@@ -449,6 +450,7 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
     # 1. checksum list of the source
     stats: mf.FileStats = {}
     expected = mf.build_manifest(src, stats=stats)
+    mf.refuse_uncopyable(src, stats, "migrate")
     mf.refuse_hard_links(stats)
 
     # 2-3. copy into the image at a temporary path and check the copy
@@ -467,6 +469,7 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
                 "check the mounted images in Disk Utility, then run migrate again",
             )
         _copy_into_image(deps, name, src, tmp)
+        mf.restore_times(src, tmp, expected, stats)
         diff = mf.compare(expected, mf.build_manifest(tmp, volume_root=True))
         if not diff.ok():
             raise _mismatch(
@@ -513,15 +516,30 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
     os.rename(src, plain)
     # The rename itself updates the folder's ctime.
     stats["."] = os.lstat(plain)
-    os.mkdir(src, DIR_MODE)
+    hint = f"keep {plain} and the image, check finvault status and see README: Rollback"
+    try:
+        os.mkdir(src, LOCKED_MODE)
+        if macattrs.entry_count(src):
+            raise FinvaultError(f"{src} holds files written after the rename", f"move them aside, then {hint}")
+    except OSError as exc:
+        raise FinvaultError(f"could not prepare {src} after the rename ({exc})", hint) from exc
     try:
         deps.platform.attach(image, src, pw)
-    except FinvaultError:
-        os.rmdir(src)
-        os.rename(plain, src)
-        raise
-    os.chmod(src, src_mode)
+    except (FinvaultError, OSError) as exc:
+        try:
+            os.rmdir(src)
+            os.rename(plain, src)
+        except OSError as rollback:
+            raise FinvaultError(f"could not restore {src} after attach failed ({rollback})", hint) from exc
+        raise FinvaultError(
+            f"could not attach {image} ({exc})",
+            f"the original is back at {src}. Check finvault status, rename the closed image aside, "
+            f"then run finvault init {name} and finvault migrate {name}",
+        ) from exc
+    if not is_unlocked_at_path(folder, attached_by_folder(cfg, deps).get(name)):
+        raise FinvaultError(f"the image for {name} did not mount at {src}", hint)
     try:
+        os.chmod(src, src_mode)
         mf.save_manifest(src, expected)
     except OSError as exc:
         raise FinvaultError(
@@ -573,6 +591,8 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
     hint = "keep the .plain folders, stop programs writing to them and run finvault archive again"
     stats: dict[str, mf.FileStats] = {p: {} for _f, p in plains}
     expected = {os.path.basename(p): mf.build_manifest(p, stats=stats[p]) for _f, p in plains}
+    for path, entries in stats.items():
+        mf.refuse_uncopyable(path, entries, "archive")
     deps.platform.create_archive(out, [p for _f, p in plains], "finvault-archive", pw)
     os.chmod(out, 0o600)
     tmp = tempfile.mkdtemp(prefix="archive-", dir=cfg.mnt_dir)
@@ -585,7 +605,8 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
                 got = mf.build_manifest(tmp, volume_root=True)
             else:
                 got = mf.build_manifest(os.path.join(tmp, base))
-            diff = mf.compare(want, got)
+            # A read-only hdiutil -srcfolder archive can lose creation dates.
+            diff = mf.compare(want, got, check_birthtime=False)
             if not diff.ok():
                 raise _mismatch(f"archive copy of {base} does not match", hint, diff)
     finally:
@@ -620,37 +641,56 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
 
 
 def _prepare_mountpoint(path: str) -> None:
-    """Open just this mountpoint, immediately before the final check and attach."""
+    """Only the mounted image may be writable at this path."""
     if not os.path.lexists(path):
-        os.mkdir(path, DIR_MODE)
-    elif _mode(path) == LOCKED_MODE:
-        os.chmod(path, DIR_MODE, follow_symlinks=False)
+        os.mkdir(path, LOCKED_MODE)
+    elif _mode(path) != LOCKED_MODE:
+        os.chmod(path, LOCKED_MODE, follow_symlinks=False)
+
+
+def _outside_warning(path: str, count: int) -> str:
+    written = "1 file was" if count == 1 else f"{count} files were"
+    recovery = "Move them aside, unlock, then move them into the folder."
+    if not os.path.lexists(path + ".plain"):
+        recovery = "If this is the original folder, migrate it first. Otherwise move the files aside before unlocking."
+    return (
+        f"{written} written into {path} while its image wasn't mounted. "
+        f"These files are outside the vault and block unlock. {recovery}"
+    )
 
 
 def _relock_closed(path: str, warn: Callable[[str], None]) -> None:
     """Close a prepared mountpoint and check for late writes without reopening it."""
     try:
-        if os.path.islink(path) or not os.path.isdir(path) or os.path.ismount(path) or _mode(path) == LOCKED_MODE:
+        if os.path.islink(path) or not os.path.isdir(path) or os.path.ismount(path):
             return
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            # Stop new writes before counting, using the same directory for both.
+        if _mode(path) == LOCKED_MODE:
+            count = macattrs.entry_count(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                os.fchmod(fd, LOCKED_MODE)
-            except OSError as exc:
-                warn(f"couldn't set {path} back to mode 000 ({exc.strerror or exc}); run finvault lock")
-            count = len(os.listdir(fd))
-        finally:
-            os.close(fd)
+                # Stop new writes before counting, using the same directory for both.
+                try:
+                    os.fchmod(fd, LOCKED_MODE)
+                except OSError as exc:
+                    warn(f"couldn't set {path} back to mode 000 ({exc.strerror or exc}); run finvault lock")
+                count = len(os.listdir(fd))
+            finally:
+                os.close(fd)
     except OSError as exc:
         warn(f"couldn't secure and check {path} ({exc.strerror or exc}); check for files and run finvault lock")
         return
     if count:
-        unit = "file" if count == 1 else "files"
-        warn(
-            f"{path} has files written while unlocking ({count} {unit}); they're outside the vault. "
-            "Move them into the folder after unlocking, or delete them"
+        warn(_outside_warning(path, count))
+
+
+def _files_at_closed_path(folder: Folder) -> str:
+    if not os.path.lexists(folder.path + ".plain"):
+        return (
+            f"{folder.path} holds files and isn't migrated: if you rolled it back, remove it from the config "
+            f"(README: Rollback); otherwise run finvault migrate {folder.name}"
         )
+    return f"{folder.path} holds files outside the vault. Move them aside, unlock, then move them into the folder"
 
 
 def _unlock_folder(cfg: Config, deps: Deps, folder: Folder, pw: str) -> str | None:
@@ -658,19 +698,19 @@ def _unlock_folder(cfg: Config, deps: Deps, folder: Folder, pw: str) -> str | No
     path = folder.path
     if os.path.lexists(path):
         if os.path.islink(path) or not os.path.isdir(path):
-            return "not a folder; check the path in the config"
+            return f"{path} is not a folder; check the path in the config"
         if os.path.ismount(path):
-            return "already a mountpoint; unmount it first"
-        if _mode(path) != LOCKED_MODE and os.listdir(path):
-            return "folder has files in it; migrate it first or move them away"
+            return f"{path} is already a mountpoint; unmount it first"
+        if macattrs.entry_count(path):
+            return _files_at_closed_path(folder)
     elif not os.path.isdir(os.path.dirname(path)):
         return f"parent folder {os.path.dirname(path)} is missing; create it first"
 
     attached = False
     try:
         _prepare_mountpoint(path)
-        if os.listdir(path):
-            return "folder has files in it; move the folder aside before unlocking"
+        if macattrs.entry_count(path):
+            return _files_at_closed_path(folder)
         deps.platform.attach(cfg.image_path(folder), path, pw)
         attached = True
         return None
@@ -734,11 +774,11 @@ def unlock(cfg: Config, deps: Deps) -> Outcome:
             try:
                 problem = _unlock_folder(cfg, deps, f, pw)
             except OSError as exc:
-                problem = f"can't prepare it ({exc.strerror or exc}); check the folder permissions and try again"
+                problem = f"can't prepare {f.path} ({exc.strerror or exc}); check the folder permissions and try again"
             except FinvaultError as exc:
-                problem = str(exc)
+                problem = f"{f.path}: {exc}"
             if problem:
-                failed.append({"name": f.name, "reason": f"{f.path}: {problem}"})
+                failed.append({"name": f.name, "reason": problem})
             else:
                 unlocked.append(f.name)
     if unlocked:
@@ -780,7 +820,13 @@ def _settled_after_detach(cfg: Config, deps: Deps, closed: list[str]) -> tuple[d
 
 
 def _not_mode_000(
-    cfg: Config, deps: Deps, att: dict[str, Attached], closed: list[str], relocked: list[str]
+    cfg: Config,
+    deps: Deps,
+    att: dict[str, Attached],
+    closed: list[str],
+    relocked: list[str],
+    *,
+    files: dict[str, int],
 ) -> list[str]:
     """Warn about any attached image or closed folder not left as a mode-000 directory.
 
@@ -798,9 +844,13 @@ def _not_mode_000(
             continue
         if os.path.islink(f.path) or not os.path.isdir(f.path) or _mode(f.path) != LOCKED_MODE:
             bad.add(f.name)
+        elif f.path in files:
+            # Already mode 000 but nonempty. Report these under files_outside.
+            bad.discard(f.name)
     names = [f.name for f in cfg.folders if f.name in bad]
     if names:
-        deps.warn(f"{', '.join(names)} still attached or not set to mode 000; run finvault lock again")
+        hint = "check finvault status and the folder paths" if files else "run finvault lock again"
+        deps.warn(f"{', '.join(names)} still attached or not set to mode 000; {hint}")
     return names
 
 
@@ -808,12 +858,7 @@ def _has_source_files(path: str) -> bool:
     """Check a closed source without opening up a protected mountpoint."""
     try:
         info = os.lstat(path)
-        if not stat.S_ISDIR(info.st_mode):
-            return False
-        if stat.S_IMODE(info.st_mode) == LOCKED_MODE:
-            # APFS counts directory entries in st_nlink, including . and ..
-            return info.st_nlink > 2
-        return bool(os.listdir(path))
+        return stat.S_ISDIR(info.st_mode) and _entry_count(path) > 0
     except FileNotFoundError:
         return False
     except OSError as exc:
@@ -826,7 +871,12 @@ def _migration_step(cfg: Config, folder: Folder) -> str | None:
     if not os.path.isdir(cfg.image_path(folder)):
         return f"run finvault init {name} and finvault migrate {name}, then finvault lock"
     if _has_source_files(folder.path):
-        return f"run finvault migrate {name}, then finvault lock"
+        if os.path.lexists(folder.path + ".plain"):
+            return "Move these files aside, unlock, then move them into the folder and run finvault lock"
+        return (
+            f"if this is the original folder, run finvault migrate {name}, then finvault lock. "
+            "If already migrated, move the files aside before unlocking (README: Daily routine)"
+        )
     return None
 
 
@@ -869,22 +919,37 @@ def _mnt_leftovers(cfg: Config, mounted: set[str]) -> list[str]:
         raise FinvaultError(f"can't inspect {root}: {exc}", "restore access and run finvault lock again") from exc
 
 
-def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> list[str]:
+def _entry_count(path: str) -> int:
+    try:
+        return macattrs.entry_count(path)
+    except OSError as exc:
+        raise FinvaultError(f"could not check {path} ({exc})", "check the folder permissions and try again") from exc
+
+
+def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> tuple[list[str], dict[str, int]]:
     """Set each closed vault folder to mode 000. Never touches a folder with files, or follows a symlink."""
     done: list[str] = []
+    files: dict[str, int] = {}
     for f in cfg.folders:
         if f.name in att or not os.path.isdir(cfg.image_path(f)) or not os.path.isdir(f.path):
             continue
         if os.path.islink(f.path):
             # chmod would change the link's target; _not_mode_000 reports it instead.
             continue
-        if _has_source_files(f.path):
-            deps.warn(f"{f.path} has files but its image is closed; left as is (migrate it, or move them in)")
-            continue
-        if _mode(f.path) != LOCKED_MODE:
-            os.chmod(f.path, LOCKED_MODE)
-        done.append(f.name)
-    return done
+        count = _entry_count(f.path)
+        if not count and _mode(f.path) != LOCKED_MODE:
+            try:
+                os.chmod(f.path, LOCKED_MODE, follow_symlinks=False)
+            except OSError as exc:
+                deps.warn(f"could not secure {f.path} ({exc}); check permissions and run finvault lock")
+                continue
+            count = _entry_count(f.path)
+        if count:
+            files[f.path] = count
+            deps.warn(_outside_warning(f.path, count))
+        else:
+            done.append(f.name)
+    return done, files
 
 
 def _open_in_vault(deps: Deps, att: dict[str, Attached]) -> list[Process]:
@@ -1007,7 +1072,7 @@ def _require_archive_unlocked(cfg: Config, att: dict[str, Attached], *, locking:
     assert cfg.sweep is not None
     folder = cfg.folder(cfg.sweep.archive_folder)
     if not is_unlocked_at_path(folder, att.get(folder.name)):
-        hint = _migration_step(cfg, folder) if locking else None
+        hint = _migration_step(cfg, folder) if folder.name not in att else None
         raise FinvaultError(
             f"the sweep archive lives in {folder.name}, which is not unlocked",
             hint or "run finvault unlock first (or use lock --skip-sweep, then unlock, then lock)",
@@ -1211,8 +1276,8 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     for name in att_after:
         if not any(item["name"] == name for item in failed):
             failed.append({"name": name, "reason": "image is still open. Run finvault lock again"})
-    relocked = _relock_mountpoints(cfg, deps, att_after)
-    not_locked = _not_mode_000(cfg, deps, att_after, locked, relocked)
+    relocked, files = _relock_mountpoints(cfg, deps, att_after)
+    not_locked = _not_mode_000(cfg, deps, att_after, locked, relocked, files=files)
     unprotected = _not_in_vault(cfg, att_after)
     leftovers = _mnt_leftovers(cfg, mounted)
     data: dict[str, object] = {"locked": [n for n in locked if n not in att_after], "sweep": sweep_report}
@@ -1229,6 +1294,8 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
         deps.warn(f"inspect the entries under {cfg.mnt_dir} and move them somewhere safe, then run finvault lock again")
     if not_locked:
         data["not_mode_000"] = not_locked
+    if files:
+        data["files_outside"] = files
     left: dict[str, object] = {}
     if cfg.sweep is not None and not skip_sweep:
         left = _check_traces(cfg, pending, last_plan, initial_backups)
@@ -1238,10 +1305,11 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
             deps.warn("restore the missing project aliases listed in pending-sweep.json, then unlock and lock again")
         if left and last_plan is None:
             data["traces_outside"] = left
+            hint = "run finvault lock again" if cfg.sweep.archive_folder in att_after else _sweep_hint(cfg)
             if left.keys() == {"unverified"}:
-                deps.warn(f"couldn't verify the shared files — {_sweep_hint(cfg)}")
+                deps.warn(f"couldn't verify the shared files — {hint}")
             else:
-                deps.warn(f"vault traces are outside the vault ({', '.join(sorted(left))}); {_sweep_hint(cfg)}")
+                deps.warn(f"vault traces are outside the vault ({', '.join(sorted(left))}); {hint}")
         elif left:
             data["written_while_locking"] = left
             if "history_lines" in left:
@@ -1253,7 +1321,7 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     # Every remaining attachment is already in failed. A closed folder with
     # the wrong mode is an independent failure, even if another image is busy.
     code = EXIT_OK
-    if left or unprotected or leftovers or any(name not in att_after for name in not_locked):
+    if left or files or unprotected or leftovers or any(name not in att_after for name in not_locked):
         code = EXIT_FAILURE
     elif failed:
         code = EXIT_BUSY if all(item.get("busy") for item in failed) else EXIT_FAILURE

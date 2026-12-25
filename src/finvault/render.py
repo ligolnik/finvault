@@ -261,6 +261,13 @@ def _lock(payload: dict[str, object], view: _View) -> Lines:
         out.append(f"Ended terminals: {', '.join(killed)}")
     out += _reasons("Could not close:", [item for item in failed if not item.get("busy")])
     out += _not_in_vault(payload, view)
+    files = as_dict(payload.get("files_outside"))
+    if files:
+        guided = {str(item.get("path")) for item in _dicts(payload.get("not_in_vault")) if item.get("next")}
+        for path, count in files.items():
+            out.append(f"{_plural(_int(count), 'file')} outside the vault at {view.path(path)}")
+            if path not in guided:
+                out.append("Move these files aside, unlock, then move them into the folder.")
     leftovers = _strs(payload.get("mnt_leftovers"))
     if leftovers:
         out.append("Inspect these temporary entries and move them somewhere safe, then run finvault lock again:")
@@ -277,7 +284,8 @@ def _lock(payload: dict[str, object], view: _View) -> Lines:
         out += _traces(outside, view)
     not_000 = _strs(payload.get("not_mode_000"))
     if not_000:
-        out.append(f"Still attached or not set to mode 000: {', '.join(not_000)} (run finvault lock again)")
+        hint = "check finvault status and the folder paths" if files else "run finvault lock again"
+        out.append(f"Still attached or not set to mode 000: {', '.join(not_000)} ({hint})")
     return out or ["Nothing to lock"]
 
 

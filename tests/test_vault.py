@@ -221,6 +221,199 @@ class MigrationSafetyTest(VaultTestBase):
             self.fail(f"retry exited {exc.exit_code} with {exc.details}")
         self.assertEqual(outcome.exit_code, 0)
 
+    def test_migrate_blocks_writes_until_the_image_is_mounted(self) -> None:
+        self.cfg = replace(self.cfg, folders=(self.cfg.folder("docs"),))
+        self.docs.chmod(0o750)
+
+        def attach(image: str, path: str, pw: str) -> None:
+            if Path(path) == self.docs:
+                self.assertEqual(mode(path), 0)
+                with self.assertRaises(PermissionError):
+                    (self.docs / "late").write_text("outside")
+            FakePlatform.attach(self.platform, image, path, pw)
+
+        with mock.patch.object(self.platform, "attach", side_effect=attach):
+            self.migrate()
+        self.assertEqual(mode(str(self.docs)), 0o750)
+        self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
+
+    def test_migrate_does_not_open_a_bare_folder_on_false_attach_success(self) -> None:
+        def attach(image: str, path: str, pw: str) -> None:
+            if Path(path) != self.docs:
+                FakePlatform.attach(self.platform, image, path, pw)
+
+        with mock.patch.object(self.platform, "attach", side_effect=attach), self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("Rollback", ctx.exception.hint)
+        self.assertEqual(mode(str(self.docs)), 0)
+        self.assertTrue((self.plain / "report.txt").exists())
+        self.assertFalse((self.content / ".finvault/copy-in-progress").exists())
+
+    def test_failed_final_attach_restores_original_and_explains_protected_image(self) -> None:
+        def attach(image: str, path: str, pw: str) -> None:
+            if Path(path) == self.docs:
+                raise FinvaultError("attach failed", "check the image")
+            FakePlatform.attach(self.platform, image, path, pw)
+
+        with mock.patch.object(self.platform, "attach", side_effect=attach), self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertEqual((self.docs / "report.txt").read_text(), "report a")
+        self.assertFalse(self.plain.exists())
+        self.assertFalse((self.content / ".finvault/copy-in-progress").exists())
+        self.assertIn("rename the closed image aside", ctx.exception.hint)
+
+    def test_unlock_after_rollback_explains_how_to_retire_the_folder(self) -> None:
+        self.migrate()
+        vault.lock(self.cfg, self.deps)
+        self.docs.rmdir()
+        self.plain.rename(self.docs)
+        out = vault.unlock(self.cfg, self.deps)
+        self.assertEqual(out.exit_code, 1)
+        reason = str(out.data["failed"])
+        self.assertIn("remove it from the config", reason)
+        self.assertIn("README: Rollback", reason)
+        self.assertIn("finvault migrate docs", reason)
+        self.assertEqual(self.platform.mounts, {})
+        self.assertTrue(self.image.is_dir())
+
+    def test_migrate_refuses_special_files_before_copying(self) -> None:
+        pipe = self.docs / "sub/pipe"
+        os.mkfifo(pipe)
+        with mock.patch.object(self.platform, "rsync") as copy, self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        copy.assert_not_called()
+        self.assertIn("special files", ctx.exception.message)
+        self.assertIn("sub/pipe", ctx.exception.message)
+        self.assertIn("remove", ctx.exception.hint)
+
+    def test_archive_refuses_special_files_before_building(self) -> None:
+        self.migrate()
+        os.mkfifo(self.plain / "pipe")
+        with (
+            mock.patch.object(self.platform, "create_archive", side_effect=FinvaultError("unexpected build")) as build,
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.archive(self.cfg, self.deps)
+        build.assert_not_called()
+        self.assertIn(".plain", ctx.exception.message)
+        self.assertIn("pipe", ctx.exception.message)
+        self.assertIn("archive", ctx.exception.hint)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs Finder flags")
+    def test_migrate_names_finder_locked_files_before_copying(self) -> None:
+        path = self.docs / "report.txt"
+        os.chflags(path, stat.UF_IMMUTABLE)
+        try:
+            with mock.patch.object(self.platform, "rsync") as copy, self.assertRaises(FinvaultError) as ctx:
+                self.migrate()
+            copy.assert_not_called()
+            self.assertIn("report.txt", ctx.exception.message)
+            self.assertIn("chflags nouchg", ctx.exception.hint)
+        finally:
+            os.chflags(path, 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs Finder flags")
+    def test_archive_names_finder_locked_folders_before_building(self) -> None:
+        self.migrate()
+        path = self.plain / "sub"
+        os.chflags(path, stat.UF_IMMUTABLE)
+        try:
+            with (
+                mock.patch.object(self.platform, "create_archive", side_effect=FinvaultError("unexpected")) as build,
+                self.assertRaises(FinvaultError) as ctx,
+            ):
+                vault.archive(self.cfg, self.deps)
+            build.assert_not_called()
+            self.assertIn("locked in Finder", ctx.exception.message)
+            self.assertIn("sub", ctx.exception.message)
+            self.assertIn("archive", ctx.exception.hint)
+        finally:
+            os.chflags(path, 0)
+
+    def test_migrate_restores_file_and_folder_dates_after_a_lossy_copy(self) -> None:
+        birth = 946_684_800_000_000_000
+        edited = 1_672_531_200_123_456_789
+        # The folder was created and edited within one second. Truncating
+        # its mtime moves creation too far back for utime alone to repair.
+        folder_birth = edited - 100
+        for name in ("sub/data.csv", "sub"):
+            os.utime(self.docs / name, ns=(edited, folder_birth if name == "sub" else birth))
+            os.utime(self.docs / name, ns=(edited, edited))
+
+        def lossy_copy(src: str, dst: str) -> None:
+            FakePlatform.rsync(self.platform, src, dst)
+            for name in ("sub/data.csv", "sub"):
+                os.utime(Path(dst, name), ns=(edited, edited - 123_456_789))
+
+        with mock.patch.object(self.platform, "rsync", side_effect=lossy_copy):
+            self.migrate()
+        for name in ("sub/data.csv", "sub"):
+            st = (self.docs / name).stat()
+            self.assertEqual(st.st_mtime_ns, edited)
+            if sys.platform == "darwin":
+                self.assertEqual(st.st_birthtime, (self.plain / name).stat().st_birthtime)
+        self.assertEqual(vault.verify(self.cfg, self.deps).exit_code, 0)
+
+    def test_verify_detects_file_and_folder_mtime_only_changes(self) -> None:
+        self.migrate()
+        for name in ("sub/data.csv", "sub"):
+            path = self.docs / name
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+        result = vault.verify(self.cfg, self.deps)
+        self.assertEqual(result.exit_code, EXIT_MISMATCH)
+        self.assertEqual(result.data["images"][0]["examples"], ["sub", "sub/data.csv"])  # type: ignore[index]
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs macOS birthtime")
+    def test_verify_detects_creation_only_changes_but_archive_allows_them(self) -> None:
+        self.migrate()
+        path = self.docs / "report.txt"
+        st = path.stat()
+        os.utime(path, ns=(st.st_atime_ns, 946_684_800_000_000_000))
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotEqual(st.st_birthtime, path.stat().st_birthtime)
+        self.assertEqual(vault.verify(self.cfg, self.deps).exit_code, EXIT_MISMATCH)
+
+        def change_birth(out: str, srcfolders: Sequence[str], volname: str, passphrase: str) -> None:
+            FakePlatform.create_archive(self.platform, out, srcfolders, volname, passphrase)
+            archived = Path(out + ".d", "content/report.txt")
+            os.utime(archived, ns=(st.st_atime_ns, 946_684_800_000_000_000))
+            os.utime(archived, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        with mock.patch.object(self.platform, "create_archive", side_effect=change_birth):
+            self.assertEqual(vault.archive(self.cfg, self.deps).exit_code, 0)
+
+    def test_archive_still_checks_modification_times(self) -> None:
+        self.migrate()
+
+        def change_mtime(out: str, srcfolders: Sequence[str], volname: str, passphrase: str) -> None:
+            FakePlatform.create_archive(self.platform, out, srcfolders, volname, passphrase)
+            path = Path(out + ".d", "content/report.txt")
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+
+        with (
+            mock.patch.object(self.platform, "create_archive", side_effect=change_mtime),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.archive(self.cfg, self.deps)
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("report.txt", str(ctx.exception.details))
+
+    def test_migrate_reports_a_timestamp_only_change_at_handoff(self) -> None:
+        def attach(image: str, path: str, pw: str) -> None:
+            FakePlatform.attach(self.platform, image, path, pw)
+            if Path(path) == self.docs:
+                folder = self.docs / "sub"
+                st = folder.stat()
+                os.utime(folder, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+
+        with mock.patch.object(self.platform, "attach", side_effect=attach), self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertEqual(ctx.exception.exit_code, EXIT_MISMATCH)
+        self.assertIn("sub", str(ctx.exception.details))
+        self.assertFalse((self.docs / ".finvault/migration-complete").exists())
+
     def test_migrate_protects_image_edits_after_rollback(self) -> None:
         self.migrate()
         (self.docs / "report.txt").write_text("only in the image")
@@ -557,6 +750,86 @@ class MigrationSafetyTest(VaultTestBase):
 
 
 class LockUnlockTest(VaultTestBase):
+    def test_fake_attach_hides_plain_files_until_detach(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+        docs = cfg.folder("docs")
+        platform.attach(cfg.image_path(docs), docs.path, PASSPHRASE)
+        self.assertFalse(Path(docs.path, "report.txt").exists())
+        out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
+        self.assertEqual(Path(docs.path, "report.txt").read_text(), "report a")
+        self.assertEqual(out.data.get("files_outside"), {docs.path: 3})
+
+    def test_unlock_blocks_writes_to_existing_and_new_mountpoints(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        os.rmdir(cfg.folder("notes").path)
+
+        def attach(image: str, path: str, pw: str) -> None:
+            self.assertEqual(mode(path), 0)
+            with self.assertRaises(PermissionError):
+                Path(path, "late").write_text("outside")
+            FakePlatform.attach(platform, image, path, pw)
+
+        with mock.patch.object(platform, "attach", side_effect=attach):
+            self.assertEqual(vault.unlock(cfg, deps).data["unlocked"], ["docs", "notes"])
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+
+    def test_lock_and_unlock_find_plain_files_even_under_mode_zero(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        docs = cfg.folder("docs").path
+        os.chmod(docs, 0o700)
+        Path(docs, "stray").touch()
+        os.chmod(docs, 0)
+        warnings: list[str] = []
+        deps.warn = warnings.append
+        out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
+        self.assertEqual(out.data["files_outside"], {docs: 1})
+        self.assertIn(f"1 file was written into {docs}", warnings[0])
+        self.assertIn("Move them aside", warnings[0])
+        self.assertNotIn("run finvault lock again", " ".join(warnings))
+        out = vault.unlock(cfg, deps)
+        self.assertEqual(out.exit_code, 1)
+        self.assertIn("Move them aside", str(out.data["failed"]))
+        self.assertNotIn(docs, platform.mounts.values())
+        self.assertEqual(mode(docs), 0)
+
+    def test_unreadable_mountpoint_count_prevents_attach_and_a_clean_lock(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        platform.calls.clear()
+        with mock.patch.object(vault, "macattrs", create=True) as attrs:
+            attrs.entry_count.side_effect = PermissionError("cannot count entries")
+            out = vault.unlock(cfg, deps)
+            self.assertEqual(out.exit_code, 1)
+            self.assertIn("permissions", str(out.data["failed"]))
+            self.assertEqual(platform.calls, [])
+            with self.assertRaises(FinvaultError) as ctx:
+                vault.lock(cfg, deps)
+            self.assertIn("permissions", ctx.exception.hint)
+        self.assertTrue(all(mode(f.path) == 0 for f in cfg.folders))
+
+    def test_sweep_hints_after_init_explain_migration(self) -> None:
+        cfg = self.vault_config()
+        self._vault_history_line(cfg)
+        warnings: list[str] = []
+        deps = replace(fake_deps(FakePlatform()), warn=warnings.append)
+        vault.init(cfg, deps, "docs")
+        self.assertIn("finvault migrate docs", str(vault.status(cfg, deps).data["warnings"]))
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 1)
+        self.assertIn("finvault migrate docs", warnings[-1])
+        self.assertNotIn("unlock, then lock", warnings[-1])
+        vault.init(cfg, deps, "notes")
+        vault.migrate(cfg, deps, "notes")
+        with self.assertRaises(FinvaultError) as ctx:
+            vault.lock(cfg, deps)
+        self.assertIn("finvault migrate docs", ctx.exception.hint)
+
     def test_five_lock_unlock_cycles(self) -> None:
         cfg, platform, deps = self.setup_vault()
         for _ in range(5):
@@ -703,7 +976,7 @@ class LockUnlockTest(VaultTestBase):
             mock.patch.object(platform, "attach", side_effect=attach),
         ):
             self.assertEqual(vault.unlock(cfg, deps).exit_code, 0)
-        self.assertEqual(events, [("check", 0, 0), (docs, 0o700, 0), (notes, 0o700, 0o700)])
+        self.assertEqual(events, [("check", 0, 0), (docs, 0, 0), (notes, mode(docs), 0)])
 
     def test_cancelled_attach_warns_about_plaintext_and_relocks_without_deleting_it(self) -> None:
         cfg, platform, deps = self.setup_vault()
@@ -713,6 +986,7 @@ class LockUnlockTest(VaultTestBase):
         late = Path(docs, "late.jsonl")
 
         def interrupt(_image: str, path: str, _pw: str) -> None:
+            os.chmod(path, 0o700)  # another program deliberately opens the mountpoint
             Path(path, late.name).write_text("PRIVATE")
             raise KeyboardInterrupt
 
@@ -722,13 +996,10 @@ class LockUnlockTest(VaultTestBase):
         self.assertEqual([mode(docs), mode(notes)], [0, 0])
         os.chmod(docs, 0o700)
         self.assertEqual(late.read_text(), "PRIVATE")
-        self.assertEqual(
-            warned,
-            [
-                f"{docs} has files written while unlocking (1 file); they're outside the vault. "
-                "Move them into the folder after unlocking, or delete them"
-            ],
-        )
+        self.assertEqual(len(warned), 1)
+        self.assertIn(f"1 file was written into {docs}", warned[0])
+        self.assertIn("outside the vault", warned[0])
+        self.assertIn("Move them aside", warned[0])
 
     def test_unlock_rechecks_a_new_mountpoint_before_attach(self) -> None:
         cfg, platform, deps = self.setup_vault()
@@ -740,6 +1011,7 @@ class LockUnlockTest(VaultTestBase):
 
         def mkdir_then_write(path: str, mode: int) -> None:
             mkdir(path, mode)
+            os.chmod(path, 0o700)  # simulate a program changing permissions too
             Path(path, "first").touch()
             Path(path, "second").touch()
 
@@ -749,7 +1021,7 @@ class LockUnlockTest(VaultTestBase):
         self.assertEqual(out.exit_code, 1)
         self.assertEqual([c[2] for c in platform.calls if c[0] == "attach"], [notes])
         self.assertEqual(mode(docs), 0)
-        self.assertIn(f"{docs} has files written while unlocking (2 files)", warned[0])
+        self.assertIn(f"2 files were written into {docs}", warned[0])
         os.chmod(docs, 0o700)
         self.assertEqual(set(os.listdir(docs)), {"first", "second"})
 
@@ -760,6 +1032,7 @@ class LockUnlockTest(VaultTestBase):
         warned: list[str] = []
 
         def no_mount(_image: str, path: str, _pw: str) -> None:
+            os.chmod(path, 0o700)
             Path(path, "late.jsonl").write_text("PRIVATE")
             if path == docs:
                 raise FinvaultError("attach failed", "try again")
@@ -771,7 +1044,7 @@ class LockUnlockTest(VaultTestBase):
         self.assertEqual(out.data["unlocked"], [])
         self.assertEqual(len(warned), 2)
         for path, warning in zip((docs, notes), warned, strict=True):
-            self.assertIn(f"{path} has files written while unlocking (1 file)", warning)
+            self.assertIn(f"1 file was written into {path}", warning)
             self.assertEqual(mode(path), 0)
             os.chmod(path, 0o700)
             self.assertEqual(Path(path, "late.jsonl").read_text(), "PRIVATE")
@@ -785,7 +1058,7 @@ class LockUnlockTest(VaultTestBase):
         original_mode = mode(docs)
         out = vault.unlock(cfg, deps)
         self.assertEqual(out.exit_code, 1)
-        self.assertIn("has files", out.data["failed"][0]["reason"])  # type: ignore[index]
+        self.assertIn("holds files", out.data["failed"][0]["reason"])  # type: ignore[index]
         self.assertEqual(platform.mounts, {})
         self.assertEqual(mode(docs), original_mode)
 
@@ -1190,7 +1463,7 @@ class LockUnlockTest(VaultTestBase):
         def detach_then_plant_file(device: str) -> None:
             real_detach(device)
             for f in cfg.folders:
-                if os.path.isdir(f.path) and not os.listdir(f.path):
+                if os.path.isdir(f.path) and f.path not in platform.mounts.values():
                     os.rmdir(f.path)
                     Path(f.path).write_text("PLAINTEXT")
 
@@ -1223,7 +1496,8 @@ class LockUnlockTest(VaultTestBase):
 
         def detach_then_drop_a_file(device: str) -> None:
             real_detach(device)
-            if not os.path.ismount(docs) and not os.listdir(docs):
+            if docs not in platform.mounts.values():
+                os.chmod(docs, 0o700)
                 Path(docs, ".stray").write_text("x")
 
         platform.detach = detach_then_drop_a_file  # type: ignore[method-assign]  # something writes into the mountpoint
@@ -1370,12 +1644,10 @@ class LockUnlockTest(VaultTestBase):
         vault.lock(cfg, deps)
         notes = cfg.folder("notes").path
         os.rmdir(notes)
-        parent = os.path.dirname(notes)
-        os.chmod(parent, 0o500)
-        try:
+        # Only the missing mountpoint needs mkdir. Renaming the fake image
+        # into the other mountpoint needs a writable parent.
+        with mock.patch("os.mkdir", side_effect=PermissionError("cannot create mountpoint")):
             out = vault.unlock(cfg, deps)
-        finally:
-            os.chmod(parent, 0o700)
         self.assertEqual(out.exit_code, 1)
         self.assertEqual(out.data["unlocked"], ["docs"])
         self.assertEqual([f["name"] for f in out.data["failed"]], ["notes"])  # type: ignore[union-attr, index]

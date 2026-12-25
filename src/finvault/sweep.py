@@ -572,7 +572,15 @@ def traces_left(
     matched: set[str] = set()
     kept, vaulted, problems = _inspect_history(lines, paths, vault_paths, matched_projects=matched)
     if pending_projects is not None:
-        pending_projects.update(project for project in matched if not under_sweep_roots(project, current))
+        for project in matched - pending_projects:
+            try:
+                if under_sweep_roots(project, current):
+                    continue
+            except FinvaultError:
+                # A vanished parent alias can leave a known project below a
+                # mode-000 mountpoint. Keep the match for closed retries.
+                pass
+            pending_projects.add(project)
     if problems:
         out["problems"] = problems
     if vaulted:

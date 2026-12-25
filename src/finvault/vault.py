@@ -391,7 +391,6 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
                 "stop programs writing there and run finvault migrate again",
                 diff,
             )
-        mf.save_manifest(tmp, expected)
     except OSError as exc:
         raise FinvaultError(
             f"could not finish the temporary copy of {name} ({exc})",
@@ -416,6 +415,16 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         os.rename(plain, src)
         raise
     os.chmod(src, src_mode)
+    # The checksum list goes in only now that the image is open at the real
+    # path: from here on it may hold edits, so a later migrate must refuse it.
+    # A failure before this point leaves an image a retry can refresh.
+    try:
+        mf.save_manifest(src, expected)
+    except OSError as exc:
+        raise FinvaultError(
+            f"could not save the checksum list for {name} ({exc})",
+            f"keep {plain} and the image, check permissions and free space, then see Rollback in the README",
+        ) from exc
     _check_handoff(src, plain, expected, stats)
     try:
         mf.mark_migration_complete(src)

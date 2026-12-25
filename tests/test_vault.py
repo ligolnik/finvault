@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import getpass
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from finvault import cli, manifest, vault
 from finvault.config import Config, Folder
 from finvault.errors import EXIT_BUSY, EXIT_MISMATCH, FinvaultError
 from finvault.platform import Attached, MacPlatform, Process, Terminal
-from tests.helpers import FakePlatform, TempDirTest, fake_deps, make_config
+from tests.helpers import PASSPHRASE, FakePlatform, TempDirTest, fake_deps, make_config
 
 
 def mode(path: str) -> int:
@@ -625,8 +626,10 @@ class LockUnlockTest(VaultTestBase):
     def test_wrong_passphrase_unlocks_nothing_and_relocks_mountpoints(self) -> None:
         cfg, platform, deps = self.setup_vault()
         vault.lock(cfg, deps)
+        platform.calls.clear()
         with self.assertRaises(FinvaultError):
             vault.unlock(cfg, fake_deps(platform, "wrong wrong wrong"))
+        self.assertEqual(platform.calls, [])
         self.assertEqual(platform.mounts, {})
         for f in cfg.folders:
             self.assertEqual(mode(f.path), 0o000)
@@ -639,6 +642,7 @@ class LockUnlockTest(VaultTestBase):
             raise FinvaultError("no passphrase entered")
 
         def interrupted() -> str:
+            self.assertEqual([mode(f.path) for f in cfg.folders], [0, 0])
             raise KeyboardInterrupt
 
         for prompt in (no_passphrase, interrupted):
@@ -648,15 +652,110 @@ class LockUnlockTest(VaultTestBase):
             for f in cfg.folders:
                 self.assertEqual(mode(f.path), 0o000)
 
+    def test_unlock_checks_the_passphrase_before_opening_one_mountpoint_at_a_time(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        events: list[tuple[str, int, int]] = []
+        docs, notes = cfg.vault_paths()
+
+        def check(image: str, pw: str) -> bool:
+            events.append(("check", mode(docs), mode(notes)))
+            return FakePlatform.check_passphrase(platform, image, pw)
+
+        def attach(image: str, path: str, pw: str) -> None:
+            events.append((path, mode(docs), mode(notes)))
+            FakePlatform.attach(platform, image, path, pw)
+
+        with (
+            mock.patch.object(platform, "check_passphrase", side_effect=check),
+            mock.patch.object(platform, "attach", side_effect=attach),
+        ):
+            self.assertEqual(vault.unlock(cfg, deps).exit_code, 0)
+        self.assertEqual(events, [("check", 0, 0), (docs, 0o700, 0), (notes, 0o700, 0o700)])
+
+    def test_cancelled_attach_warns_about_plaintext_and_relocks_without_deleting_it(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        docs, notes = cfg.vault_paths()
+        warned: list[str] = []
+        late = Path(docs, "late.jsonl")
+
+        def interrupt(_image: str, path: str, _pw: str) -> None:
+            Path(path, late.name).write_text("PRIVATE")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "attach", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            vault.unlock(cfg, replace(deps, warn=warned.append))
+        self.assertEqual(platform.mounts, {})
+        self.assertEqual([mode(docs), mode(notes)], [0, 0])
+        os.chmod(docs, 0o700)
+        self.assertEqual(late.read_text(), "PRIVATE")
+        self.assertEqual(
+            warned,
+            [
+                f"{docs} has files written while unlocking (1 file); they're outside the vault. "
+                "Move them into the folder after unlocking, or delete them"
+            ],
+        )
+
+    def test_unlock_rechecks_a_new_mountpoint_before_attach(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        docs, notes = cfg.vault_paths()
+        os.rmdir(docs)
+        warned: list[str] = []
+        mkdir = os.mkdir
+
+        def mkdir_then_write(path: str, mode: int) -> None:
+            mkdir(path, mode)
+            Path(path, "first").touch()
+            Path(path, "second").touch()
+
+        platform.calls.clear()
+        with mock.patch("os.mkdir", side_effect=mkdir_then_write):
+            out = vault.unlock(cfg, replace(deps, warn=warned.append))
+        self.assertEqual(out.exit_code, 1)
+        self.assertEqual([c[2] for c in platform.calls if c[0] == "attach"], [notes])
+        self.assertEqual(mode(docs), 0)
+        self.assertIn(f"{docs} has files written while unlocking (2 files)", warned[0])
+        os.chmod(docs, 0o700)
+        self.assertEqual(set(os.listdir(docs)), {"first", "second"})
+
+    def test_unlock_warns_and_relocks_when_attach_fails_or_leaves_no_mount(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        docs, notes = cfg.vault_paths()
+        warned: list[str] = []
+
+        def no_mount(_image: str, path: str, _pw: str) -> None:
+            Path(path, "late.jsonl").write_text("PRIVATE")
+            if path == docs:
+                raise FinvaultError("attach failed", "try again")
+            # The second attach reports success, but the image isn't at its path.
+
+        with mock.patch.object(platform, "attach", side_effect=no_mount):
+            out = vault.unlock(cfg, replace(deps, warn=warned.append))
+        self.assertEqual(out.exit_code, 1)
+        self.assertEqual(out.data["unlocked"], [])
+        self.assertEqual(len(warned), 2)
+        for path, warning in zip((docs, notes), warned, strict=True):
+            self.assertIn(f"{path} has files written while unlocking (1 file)", warning)
+            self.assertEqual(mode(path), 0)
+            os.chmod(path, 0o700)
+            self.assertEqual(Path(path, "late.jsonl").read_text(), "PRIVATE")
+
     def test_unlock_refuses_a_folder_that_still_has_plain_files(self) -> None:
         cfg = self.vault_config()
         platform = FakePlatform()
         deps = fake_deps(platform)
         vault.init(cfg, deps, "docs")
+        docs = cfg.folder("docs").path
+        original_mode = mode(docs)
         out = vault.unlock(cfg, deps)
         self.assertEqual(out.exit_code, 1)
         self.assertIn("has files", out.data["failed"][0]["reason"])  # type: ignore[index]
         self.assertEqual(platform.mounts, {})
+        self.assertEqual(mode(docs), original_mode)
 
     def test_lock_never_sets_000_on_a_folder_with_files(self) -> None:
         cfg = self.vault_config()
@@ -1058,22 +1157,25 @@ class LockUnlockTest(VaultTestBase):
         self.assertIn(os.path.realpath(cfg.image_path(cfg.folder("docs"))), platform.mounts)
 
     def test_an_interrupted_unlock_relocks_every_folder_it_prepared(self) -> None:
-        cfg, _platform, deps = self.setup_vault()
+        cfg, platform, deps = self.setup_vault()
         vault.lock(cfg, deps)
+        docs, notes = cfg.vault_paths()
         real_prepare = vault._prepare_mountpoint  # pyright: ignore[reportPrivateUsage]  # inject a Ctrl-C mid-way
-        calls: list[str] = []
 
-        def prepare_then_interrupt(path: str) -> str | None:
-            calls.append(path)
-            if len(calls) == 2:
+        def prepare_then_interrupt(path: str) -> None:
+            real_prepare(path)
+            if path == notes:
+                self.assertEqual(mode(docs), 0o000)
                 raise KeyboardInterrupt
-            return real_prepare(path)
 
+        # Fail the first attach so both folders are closed when the second preparation is interrupted.
         with (
+            mock.patch.object(platform, "attach", side_effect=FinvaultError("attach failed")) as attach,
             mock.patch.object(vault, "_prepare_mountpoint", side_effect=prepare_then_interrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             vault.unlock(cfg, deps)
+        attach.assert_called_once()
         for f in cfg.folders:
             self.assertEqual(mode(f.path), 0o000)
 
@@ -1151,6 +1253,45 @@ class TwoVaultsTest(VaultTestBase):
 
 
 class CliTest(VaultTestBase):
+    def test_passphrase_prompts_refuse_getpass_fallback_before_reading_stdin(self) -> None:
+        for prompt, command, confirm in (
+            (cli.ask_passphrase, "unlock", False),
+            (cli.ask_new_passphrase, "init", False),
+            (cli.ask_new_passphrase, "init", True),
+        ):
+            stdin = io.StringIO((PASSPHRASE + "\n") * 2)
+            stderr = io.StringIO()
+            # For confirmation only, let the first prompt succeed before the terminal goes away.
+            replies = [PASSPHRASE, mock.DEFAULT] if confirm else None
+            with (
+                self.subTest(command=command, confirm=confirm),
+                mock.patch("sys.stdin", stdin),
+                redirect_stderr(stderr),
+                mock.patch("getpass.os.open", side_effect=OSError),
+                mock.patch("getpass.getpass", wraps=getpass.getpass, side_effect=replies),
+            ):
+                with self.assertRaises(FinvaultError) as ctx:
+                    prompt()
+                self.assertEqual(stdin.tell(), 0)
+                self.assertEqual(ctx.exception.message, "the passphrase must be typed at a terminal")
+                self.assertEqual(ctx.exception.hint, f"run finvault {command} in a terminal window")
+                self.assertNotIn(PASSPHRASE, stderr.getvalue())
+
+    def test_terminal_refusal_names_the_command_that_prompted(self) -> None:
+        cfg, platform, _deps = self.setup_vault()
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch.object(cli, "MacPlatform", return_value=platform),
+            mock.patch("getpass.os.open", side_effect=OSError),
+            mock.patch("sys.stdin", io.StringIO("redirected input\n")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(["archive"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["hint"], "run finvault archive in a terminal window")
+        self.assertIn("the passphrase must be typed at a terminal", err.getvalue())
+
     def run_cli(self, argv: list[str], deps: vault.Deps) -> tuple[int, dict[str, object], str]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):

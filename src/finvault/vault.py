@@ -212,6 +212,10 @@ def _vault_passphrase(cfg: Config, deps: Deps, exclude: str | None = None) -> st
     if not images:
         return deps.ask_new_passphrase()
     probe = _existing_unattached_image(cfg, deps, exclude) or images[0]
+    return _checked_passphrase(deps, probe)
+
+
+def _checked_passphrase(deps: Deps, probe: str) -> str:
     pw = deps.ask_passphrase()
     if not deps.platform.check_passphrase(probe, pw):
         raise FinvaultError("wrong passphrase for this vault", "type the passphrase this vault's images use")
@@ -524,37 +528,64 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
 # ----------------------------------------------------------------- unlock
 
 
-def _prepare_mountpoint(path: str) -> str | None:
-    """Make ``path`` an empty mode-700 folder. Returns a problem, or None when ready."""
+def _prepare_mountpoint(path: str) -> None:
+    """Open just this mountpoint, immediately before the final check and attach."""
     if not os.path.lexists(path):
-        parent = os.path.dirname(path)
-        if not os.path.isdir(parent):
-            return f"parent folder {parent} is missing"
         os.mkdir(path, DIR_MODE)
-        return None
-    if os.path.islink(path) or not os.path.isdir(path):
-        return "not a folder"
-    was_locked = _mode(path) == LOCKED_MODE
-    if was_locked:
-        os.chmod(path, DIR_MODE)
-    if os.listdir(path):
-        if was_locked:
-            os.chmod(path, LOCKED_MODE)
-        return "folder has files in it; migrate it first or move them away"
-    return None
+    elif _mode(path) == LOCKED_MODE:
+        os.chmod(path, DIR_MODE, follow_symlinks=False)
 
 
 def _relock_closed(path: str, warn: Callable[[str], None]) -> None:
-    """Set a closed, empty mountpoint back to mode 000; leave anything else alone.
-
-    Runs during cleanup, so a failure warns instead of hiding the error that
-    caused the cleanup.
-    """
+    """Close a prepared mountpoint and check for late writes without reopening it."""
     try:
-        if os.path.isdir(path) and not os.path.islink(path) and not os.path.ismount(path) and _is_empty_dir(path):
-            os.chmod(path, LOCKED_MODE)
+        if os.path.islink(path) or not os.path.isdir(path) or os.path.ismount(path) or _mode(path) == LOCKED_MODE:
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Stop new writes before counting, using the same directory for both.
+            try:
+                os.fchmod(fd, LOCKED_MODE)
+            except OSError as exc:
+                warn(f"couldn't set {path} back to mode 000 ({exc.strerror or exc}); run finvault lock")
+            count = len(os.listdir(fd))
+        finally:
+            os.close(fd)
     except OSError as exc:
-        warn(f"couldn't set {path} back to mode 000 ({exc.strerror or exc}); run finvault lock")
+        warn(f"couldn't secure and check {path} ({exc.strerror or exc}); check for files and run finvault lock")
+        return
+    if count:
+        unit = "file" if count == 1 else "files"
+        warn(
+            f"{path} has files written while unlocking ({count} {unit}); they're outside the vault. "
+            "Move them into the folder after unlocking, or delete them"
+        )
+
+
+def _unlock_folder(cfg: Config, deps: Deps, folder: Folder, pw: str) -> str | None:
+    """Leave an unmigrated folder alone. Relock a prepared one on any failure, including Ctrl-C."""
+    path = folder.path
+    if os.path.lexists(path):
+        if os.path.islink(path) or not os.path.isdir(path):
+            return "not a folder; check the path in the config"
+        if os.path.ismount(path):
+            return "already a mountpoint; unmount it first"
+        if _mode(path) != LOCKED_MODE and os.listdir(path):
+            return "folder has files in it; migrate it first or move them away"
+    elif not os.path.isdir(os.path.dirname(path)):
+        return f"parent folder {os.path.dirname(path)} is missing; create it first"
+
+    attached = False
+    try:
+        _prepare_mountpoint(path)
+        if os.listdir(path):
+            return "folder has files in it; move the folder aside before unlocking"
+        deps.platform.attach(cfg.image_path(folder), path, pw)
+        attached = True
+        return None
+    finally:
+        if not attached:
+            _relock_closed(path, deps.warn)
 
 
 def _is_unfinished_copy(path: str) -> bool:
@@ -604,44 +635,29 @@ def unlock(cfg: Config, deps: Deps) -> Outcome:
                 failed.append({"name": f.name, "reason": f"unlocked elsewhere ({where}); run finvault lock"})
         else:
             todo.append(f)
-    ready: list[Folder] = []
-    touched: list[Folder] = []
     unlocked: list[str] = []
-    try:
+    if todo:
+        pw = _checked_passphrase(deps, cfg.image_path(todo[0]))
         for f in todo:
-            touched.append(f)
             try:
-                problem = _prepare_mountpoint(f.path)
+                problem = _unlock_folder(cfg, deps, f, pw)
             except OSError as exc:
-                problem = f"can't prepare it ({exc.strerror or exc})"
+                problem = f"can't prepare it ({exc.strerror or exc}); check the folder permissions and try again"
+            except FinvaultError as exc:
+                problem = str(exc)
             if problem:
                 failed.append({"name": f.name, "reason": f"{f.path}: {problem}"})
             else:
-                ready.append(f)
-        if ready:
-            pw = deps.ask_passphrase()
-            for i, f in enumerate(ready):
-                try:
-                    deps.platform.attach(cfg.image_path(f), f.path, pw)
-                except FinvaultError as exc:
-                    if i == 0 and "wrong passphrase" in exc.message:
-                        raise
-                    failed.append({"name": f.name, "reason": str(exc)})
-                    continue
                 unlocked.append(f.name)
-    finally:
-        # A failed preparation, a cancelled prompt, a wrong passphrase or a failed
-        # attach must not leave a writable plain folder where the vault belongs.
-        for f in touched:
-            if f.name not in unlocked:
-                _relock_closed(f.path, deps.warn)
     if unlocked:
         now_att = attached_by_folder(cfg, deps)
         for name in list(unlocked):
             f = cfg.folder(name)
             if not is_unlocked_at_path(f, now_att.get(name)):
                 unlocked.remove(name)
-                failed.append({"name": name, "reason": "hdiutil reported success but the image is not at its path"})
+                _relock_closed(f.path, deps.warn)
+                reason = "hdiutil reported success but the image is not at its path; check finvault status and retry"
+                failed.append({"name": name, "reason": reason})
             elif _is_unfinished_copy(f.path):
                 unlocked.remove(name)
                 failed.append({"name": name, "reason": _close_unfinished_copy(cfg, deps, f)})

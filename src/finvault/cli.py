@@ -12,8 +12,10 @@ import json
 import os
 import sys
 import time
+import warnings
 from collections.abc import Sequence
 from datetime import datetime
+from functools import partial
 
 from finvault import __version__, render, vault
 from finvault.config import DEFAULT_CONFIG, load_config
@@ -25,32 +27,45 @@ def _warn(message: str) -> None:
     print(f"finvault: warning: {render.clean(message)}", file=sys.stderr)
 
 
-def ask_passphrase() -> str:
+def _prompt(prompt: str, command: str) -> str:
+    # getpass warns just before falling back to a possibly echoed read from stdin.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            raise FinvaultError(
+                "the passphrase must be typed at a terminal", f"run finvault {command} in a terminal window"
+            ) from None
+
+
+def ask_passphrase(command: str | None = None) -> str:
     """Read the vault passphrase from the terminal with no echo."""
-    pw = getpass.getpass("Vault passphrase: ")
+    pw = _prompt("Vault passphrase: ", command or "unlock")
     if not pw:
         raise FinvaultError("no passphrase entered", "run the command again and type the passphrase")
     return pw
 
 
-def ask_new_passphrase() -> str:
+def ask_new_passphrase(command: str | None = None) -> str:
     """Read a new passphrase twice with no echo."""
-    pw = getpass.getpass("New vault passphrase: ")
+    command = command or "init"
+    pw = _prompt("New vault passphrase: ", command)
     if len(pw) < vault.MIN_PASSPHRASE_LEN:
         raise FinvaultError(
             f"the passphrase is shorter than {vault.MIN_PASSPHRASE_LEN} characters",
             "pick a longer one and keep it in your password manager",
         )
-    if getpass.getpass("Type it again: ") != pw:
+    if _prompt("Type it again: ", command) != pw:
         raise FinvaultError("the two passphrases differ", "run the command again")
     return pw
 
 
-def default_deps() -> vault.Deps:
+def default_deps(command: str | None = None) -> vault.Deps:
     return vault.Deps(
         platform=MacPlatform(),
-        ask_passphrase=ask_passphrase,
-        ask_new_passphrase=ask_new_passphrase,
+        ask_passphrase=partial(ask_passphrase, command),
+        ask_new_passphrase=partial(ask_new_passphrase, command),
         now=datetime.now,
         sleep=time.sleep,
         warn=_warn,
@@ -149,7 +164,7 @@ def dispatch(args: argparse.Namespace, deps: vault.Deps) -> vault.Outcome:
 def main(argv: list[str] | None = None, deps: vault.Deps | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        outcome = dispatch(args, deps or default_deps())
+        outcome = dispatch(args, deps or default_deps(args.command))
     except FinvaultError as exc:
         print(f"finvault: error: {render.clean(exc.message)}", file=sys.stderr)
         if exc.hint:

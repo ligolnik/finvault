@@ -6,7 +6,7 @@ When the vault is locked, the data on disk can't be read.
 
 - **Encryption:** macOS's built-in `hdiutil`, AES-256, APFS sparse bundles. No extra software, no kernel extensions.
 - **One image per folder,** unlocked with `hdiutil attach -mountpoint <path> -nobrowse` at the folder's own path.
-- **One passphrase per vault,** typed by hand at each unlock. It goes to `hdiutil` only through standard input (`-stdinpass`). It never appears on a command line, in an environment variable, in a file or in a log.
+- **One passphrase per vault,** typed by hand at each unlock. All passphrase prompts require a terminal that can turn off echo. finvault refuses redirected passphrase input. It passes the value to `hdiutil` only through standard input (`-stdinpass`). It never appears on a command line, in an environment variable, in a file or in a log.
 - **Locked mountpoints** are empty folders set to mode 000, so nothing can quietly write plain text into them.
 - **Claude Code sweep:** at each lock, the vault's lines in Claude Code's shared history, paste cache and edit backups move into the vault, and the matching scratchpad folders are deleted.
 - **Several vaults** can live on one Mac. Each has its own config, state folder and passphrase.
@@ -101,7 +101,7 @@ Waiting to be swept: 3 history lines, 1 paste file
 | `finvault init <name>` | Create the encrypted image for a folder in `<state_dir>/images/` (mode 700). Asks for the passphrase. On the first image it asks twice (12 characters minimum). Later images must use the same one: it is checked against an existing image, locked or unlocked. |
 | `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
 | `finvault archive` | Build a read-only, encrypted, compressed image of every `.plain` folder in `<state_dir>/archive/`, check the image and recheck the originals. |
-| `finvault unlock` | Ask for the passphrase once, set each mountpoint from 000 back to 700, and unlock every image at its path. Refuses a mountpoint that holds files. |
+| `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Set each mountpoint from 000 to 700 and check that it is empty immediately before attaching its image. |
 | `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image, and set each mountpoint to mode 000. Exits `1` if vault traces were written while the images closed: history lines, pastes, backups for the vault's sessions, matching scratch folders or leftover temp files (`written_while_locking`), or a folder it could no longer read to check (`unreadable`). Unlock and lock again. On a vault that is already closed it still checks the shared files and reports what is outside under `traces_outside`. Unlock, then lock to sweep them; if the sweep's archive folder has no image yet, `init` and `migrate` it first. Also exits `1`, listing it under `not_mode_000`, when any closed folder is not mode 000; run `lock` again. |
 | `finvault status` | Which images are unlocked, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
 | `finvault verify` | Check each unlocked image against the checksum list saved inside it at migration. |
@@ -145,6 +145,13 @@ finvault unlock      # one passphrase prompt
 finvault status      # anything still busy?
 finvault lock        # refuses while busy; --force ends hc terminals in the vault
 ```
+
+If another program writes files into a mountpoint while `unlock` is opening it and the image
+fails to attach, finvault restores mode 000 and warns you with the folder path and file count.
+Those files are still outside the vault. Quit the program, confirm with `finvault status` that
+the image is closed, and rename the folder to an unused name beside it. Run `finvault unlock`
+again to recreate the mountpoint. Once the image is open, set the **renamed** folder to mode
+700 and move its files into the unlocked folder.
 
 ## The sweep
 

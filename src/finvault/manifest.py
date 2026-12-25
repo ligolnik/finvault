@@ -21,6 +21,8 @@ SCHEMA_VERSION = 1
 MANIFEST_DIR = ".finvault"
 MANIFEST_FILE = "manifest.json"
 MIGRATION_COMPLETE = "migration-complete"
+# Present only while an image is a disposable copy that has never been open at its real path.
+COPY_IN_PROGRESS = "copy-in-progress"
 # Names macOS creates at a volume root; never part of the user's data.
 VOLUME_ENTRIES = frozenset(
     {MANIFEST_DIR, ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100"}
@@ -284,6 +286,26 @@ def save_manifest(volume: str, manifest: Manifest) -> None:
     except OSError:
         os.unlink(tmp)
         raise
+
+
+def copy_in_progress(volume: str) -> bool:
+    try:
+        os.lstat(os.path.join(_metadata_dir(volume), COPY_IN_PROGRESS))
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def mark_copy_in_progress(volume: str) -> None:
+    """Mark an image as a disposable copy before anything is written into it."""
+    folder = _metadata_dir(volume)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.close(os.open(os.path.join(folder, COPY_IN_PROGRESS), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+
+
+def clear_copy_in_progress(volume: str) -> None:
+    """From here on the image may hold edits, so it must never be refreshed again."""
+    os.unlink(os.path.join(_metadata_dir(volume), COPY_IN_PROGRESS))
 
 
 def mark_migration_complete(volume: str) -> None:

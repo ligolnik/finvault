@@ -291,11 +291,21 @@ def _mismatch(what: str, hint: str, diff: mf.ManifestDiff) -> FinvaultError:
 
 
 def _copy_into_image(deps: Deps, name: str, src: str, tmp: str) -> None:
+    """Copy into an empty image, or refresh one marked as an unfinished copy; refuse anything else.
+
+    Only the copy-in-progress marker makes an image disposable. An image with
+    files and no marker may hold edits (a finished migration, an older version's,
+    or one that was open at its real path), so it is never overwritten.
+    """
     hint = f"rename it aside and run finvault init {name} for a fresh one"
     try:
-        if mf.has_migration(tmp):
+        unfinished = mf.copy_in_progress(tmp)
+        if not unfinished and mf.has_migration(tmp):
             raise FinvaultError("this image already holds a migrated copy", hint)
-        unfinished = set(os.listdir(tmp)) - mf.VOLUME_ENTRIES
+        if not unfinished and set(os.listdir(tmp)) - mf.VOLUME_ENTRIES:
+            raise FinvaultError("this image already holds files that finvault didn't mark as an unfinished copy", hint)
+        if not unfinished:
+            mf.mark_copy_in_progress(tmp)
     except OSError as exc:
         raise FinvaultError(f"cannot check the image for {name} ({exc.strerror})", hint) from exc
     if unfinished:
@@ -414,10 +424,16 @@ def migrate(cfg: Config, deps: Deps, name: str) -> Outcome:
         os.rmdir(src)
         os.rename(plain, src)
         raise
+    # Open at the real path, the image may get edits from now on: clear the
+    # disposable mark first, so no later migrate can ever refresh it.
+    try:
+        mf.clear_copy_in_progress(src)
+    except OSError as exc:
+        raise FinvaultError(
+            f"could not mark the image for {name} as in use ({exc})",
+            f"keep {plain} and the image, lock, then see Rollback in the README",
+        ) from exc
     os.chmod(src, src_mode)
-    # The checksum list goes in only now that the image is open at the real
-    # path: from here on it may hold edits, so a later migrate must refuse it.
-    # A failure before this point leaves an image a retry can refresh.
     try:
         mf.save_manifest(src, expected)
     except OSError as exc:

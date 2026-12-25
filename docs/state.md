@@ -53,22 +53,29 @@ data. It is never stored outside the image.
 - Writer: `migrate`. Readers: `verify`, `unlock` (checks it exists).
 - An unknown `schema_version` stops `verify` with "update finvault".
 
-## Migration completion marker: `<volume>/.finvault/migration-complete`
+## Migration markers: `<volume>/.finvault/copy-in-progress` and `migration-complete`
 
-`migrate` creates this empty, mode-600 file only after renaming the original to
-`.plain`, mounting the image at its real path and checking both copies. The
-checksum list and marker live in a real directory inside the encrypted image.
+Both are empty, mode-600 files in a real directory inside the encrypted image,
+next to the checksum list.
 
-Before copying, `migrate` checks the temporary mount for the marker. Its presence
-protects the image from another migration, even after rollback. A checksum list
-alone also protects an image. Older versions wrote only the list, and a failed
-final check can leave an editable image with a list but no marker.
+- `copy-in-progress`: `migrate` creates it in an empty image before copying
+  anything in, and removes it as the first step after mounting the image at its
+  real path. While it exists, the image has only ever been mounted at a temporary
+  path, so its contents are a disposable copy of the intact original.
+- `migration-complete`: `migrate` creates it last, after renaming the original to
+  `.plain`, mounting the image at its real path and checking both copies.
 
-An image with neither file and no user entries is ready for its first copy.
-If it has entries, `migrate` warns and refreshes the unfinished temporary copy
-with `rsync --delete`. The volume entries listed above are excluded. Keep the
-metadata intact. To start over, rename the locked image aside and run
-`finvault init <name>` for a fresh image.
+Before copying, `migrate` looks at the temporary mount:
+
+- Empty (no user entries, no checksum list, no markers): first copy.
+- `copy-in-progress` present: an unfinished earlier attempt. `migrate` warns and
+  refreshes the copy with `rsync --delete`, excluding the volume entries above.
+- Anything else (files without `copy-in-progress`, a checksum list, or
+  `migration-complete`): refused. Such an image may hold edits: a finished
+  migration, an older finvault's, or one that was mounted at its real path.
+
+The checksum list is written only after `copy-in-progress` is removed. To start
+over, rename the locked image aside and run `finvault init <name>` for a fresh image.
 
 ## Sweep archive: `<archive folder>/<archive_subdir>/`
 

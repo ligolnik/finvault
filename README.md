@@ -129,7 +129,7 @@ original data readable even after you removed `.plain`.
 
 If a copy stopped at the temporary mountpoint, run `finvault migrate <name>` again.
 It warns before refreshing the unfinished copy with `rsync --delete`, which removes
-stale files from the image. A completed image is protected. To migrate again after
+stale files from the image. An image that was ever open at its real path is protected. To migrate again after
 rollback, rename the old `<state_dir>/images/<name>.sparsebundle` aside while locked,
 then run `finvault init <name>` to create a fresh one.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -283,6 +284,8 @@ class MigrationSafetyTest(VaultTestBase):
 
     @unittest.skipUnless(sys.platform == "darwin", "needs macOS rsync")
     def test_real_rsync_refreshes_an_unfinished_copy_and_keeps_volume_entries(self) -> None:
+        (self.content / ".finvault").mkdir()
+        (self.content / ".finvault/copy-in-progress").touch()
         (self.content / "stale").write_text("old")
         events = self.content / ".fseventsd"
         events.mkdir()
@@ -347,6 +350,30 @@ class MigrationSafetyTest(VaultTestBase):
         self.assertFalse((self.docs / ".finvault/migration-complete").exists())
         # Exposed at the real path, so a later migrate must refuse this image.
         self.assertTrue((self.docs / ".finvault/manifest.json").exists())
+
+    def test_an_image_exposed_without_a_checksum_list_is_never_refreshed(self) -> None:
+        with (
+            mock.patch.object(vault.mf, "save_manifest", side_effect=OSError(errno.ENOSPC, "No space left on device")),
+            self.assertRaises(FinvaultError),
+        ):
+            self.migrate()
+        (self.docs / "edit-only-in-image").write_text("keep me")
+        vault.lock(self.cfg, self.deps)
+        self.docs.rmdir()
+        self.plain.rename(self.docs)
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("rename it aside", ctx.exception.hint)
+        self.assertEqual((self.content / "edit-only-in-image").read_text(), "keep me")
+
+    def test_files_in_an_image_without_the_unfinished_mark_are_refused(self) -> None:
+        (self.content / "unknown").write_text("not ours to delete")
+        self.platform.calls.clear()
+        with self.assertRaises(FinvaultError) as ctx:
+            self.migrate()
+        self.assertIn("didn't mark as an unfinished copy", ctx.exception.message)
+        self.assertFalse(any(call[0] == "rsync" for call in self.platform.calls))
+        self.assertEqual((self.content / "unknown").read_text(), "not ours to delete")
 
     def test_a_busy_refusal_after_the_copy_leaves_the_image_retryable(self) -> None:
         def copy_then_open(src: str, dst: str, *, delete: bool = False) -> None:

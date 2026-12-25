@@ -164,6 +164,25 @@ class InitMigrateTest(VaultTestBase):
         self.assertEqual(mode(str(out.data["archive"])), 0o600)
         archive_call = next(c for c in platform.calls if c[0] == "archive")
         self.assertEqual(archive_call[2:], tuple(f.path + ".plain" for f in cfg.folders))
+        for path in archive_call[2:]:
+            self.assertIn(path, str(out.data["next"]))
+
+    def test_archive_refuses_duplicate_basenames_with_safe_instructions(self) -> None:
+        cfg = replace(
+            self.vault_config(),
+            folders=(Folder("docs", self.path("one/Docs")), Folder("notes", self.path("two/Docs"))),
+        )
+        self.write("one/Docs.plain/a", "first")
+        self.write("two/Docs.plain/b", "second")
+        platform = FakePlatform()
+        with self.assertRaises(FinvaultError) as ctx:
+            vault.archive(cfg, fake_deps(platform))
+        self.assertIn("Docs.plain", ctx.exception.message)
+        self.assertIn("can't hold", ctx.exception.message)
+        self.assertIn("by hand", ctx.exception.hint)
+        self.assertIn("verify", ctx.exception.hint)
+        self.assertIn("skip", ctx.exception.hint)
+        self.assertEqual(platform.calls, [])
 
 
 class MigrationSafetyTest(VaultTestBase):
@@ -1304,6 +1323,87 @@ class CliTest(VaultTestBase):
         self.assertEqual(code, 1)
         self.assertFalse(payload["ok"])
         self.assertIn("config.example.toml", str(payload["hint"]))
+        self.assertIn("what to do", err)
+
+    def test_archive_only_recommends_deleting_verified_originals(self) -> None:
+        # A comma in a path must not make it look like two separate deletion targets.
+        cfg = replace(
+            self.vault_config(),
+            folders=(Folder("docs", self.path("one.plain, /Docs")), Folder("notes", self.path("two/Docs"))),
+        )
+        original = cfg.folder("docs").path + ".plain"
+        self.write("one.plain, /Docs.plain/a", "first")
+        self.write("two/Docs.plain/b", "second")
+        renamed = self.path("two/Renamed.plain")
+        os.rename(cfg.folder("notes").path + ".plain", renamed)
+        with mock.patch.object(cli, "load_config", return_value=cfg):
+            code, payload, _err = self.run_cli(["archive", "--json"], fake_deps(FakePlatform()))
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["folders"], ["docs"])
+        self.assertEqual(payload["next"], f"delete these .plain folders once you are sure: {original!r}")
+        self.assertTrue(os.path.isdir(renamed))
+
+    def test_lock_reports_disk_full_at_first_archive_append(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        docs = cfg.folder("docs").path
+        line = json.dumps({"project": docs}) + "\n"
+        history = self.write("claude/history.jsonl", line)
+        archive = os.path.join(docs, ".finvault-sweep", "history.jsonl")
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch("finvault.sweep.append_fsync", side_effect=OSError(errno.ENOSPC, "No space left on device")),
+        ):
+            code, payload, err = self.run_cli(["lock", "--json"], deps)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["command"], "lock")
+        self.assertEqual(payload["path"], archive)
+        self.assertIn("No space left", str(payload["error"]))
+        self.assertIn("free up disk space on", str(payload["hint"]))
+        self.assertIn("part of the work may have finished", str(payload["hint"]))
+        self.assertIn("run finvault status", str(payload["hint"]))
+        self.assertIn(str(payload["hint"]), err)
+        self.assertEqual(Path(history).read_text(), line)
+        self.assertEqual(len(platform.mounts), 2)
+
+    def test_sweep_reports_a_sync_failure_after_history_was_archived(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        docs = cfg.folder("docs").path
+        line = json.dumps({"project": docs}) + "\n"
+        history = self.write("claude/history.jsonl", line)
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch("finvault.sweep.fsync_dir", side_effect=OSError(errno.EIO, "Input/output error")),
+        ):
+            code, payload, err = self.run_cli(["sweep"], deps)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["path"], os.path.dirname(history))
+        self.assertIn("part of the work may have finished", str(payload["hint"]))
+        self.assertIn("run finvault status", err)
+        self.assertEqual(Path(history).read_text(), "")
+        self.assertEqual(Path(docs, ".finvault-sweep", "history.jsonl").read_text(), line)
+
+    def test_unreadable_history_reports_permissions_and_when_to_check_progress(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        history = self.write("claude/history.jsonl", "", mode=0o000)
+        for command in ("sweep", "restore-history", "status"):
+            with self.subTest(command=command), mock.patch.object(cli, "load_config", return_value=cfg):
+                code, payload, err = self.run_cli([command], deps)
+                self.assertEqual(code, 1)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["path"], history)
+                self.assertIn(f"fix the permissions on {history}", str(payload["hint"]))
+                self.assertIn(str(payload["hint"]), err)
+                self.assertEqual("run finvault status" in err, command != "status")
+
+    def test_filesystem_error_without_a_filename_still_gives_a_next_step(self) -> None:
+        with mock.patch.object(cli, "load_config", side_effect=OSError(errno.EIO, "Input/output error")):
+            code, payload, err = self.run_cli(["status"], fake_deps(FakePlatform()))
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertIn("Input/output error", str(payload["error"]))
+        self.assertTrue(payload["hint"])
         self.assertIn("what to do", err)
 
     def test_cli_status_reads_the_given_config(self) -> None:

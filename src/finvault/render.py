@@ -169,6 +169,8 @@ def _terminals(value: object, view: _View) -> Lines:
 def _error(payload: dict[str, object], view: _View) -> Lines:
     # The message and hint already went to stderr; show only the details here.
     out = _busy(payload.get("busy"), view) + _terminals(payload.get("terminals"), view)
+    if payload.get("path"):
+        out.append(f"Path: {view.path(payload['path'])}")
     killed = _strs(payload.get("killed"))
     if killed:
         out.append(f"Ended terminals: {', '.join(killed)}")

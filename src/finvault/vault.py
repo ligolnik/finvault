@@ -473,7 +473,11 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
     names = [os.path.basename(p) for _f, p in plains]
     clash = sorted({n for n in names if names.count(n) > 1})
     if clash:
-        raise FinvaultError(f".plain folders share a name: {', '.join(clash)}", "rename one folder before archiving")
+        raise FinvaultError(
+            f"the archive can't hold folders that share a name: {', '.join(clash)}",
+            "archive each of these .plain folders separately by hand and verify each encrypted copy. "
+            "Renaming just a .plain folder makes finvault skip it",
+        )
     ensure_state(cfg)
     out = os.path.join(cfg.archive_dir, f"plain-{deps.now().strftime('%Y%m%d-%H%M%S')}.dmg")
     if os.path.lexists(out):
@@ -520,7 +524,7 @@ def archive(cfg: Config, deps: Deps) -> Outcome:
             "archive": out,
             "folders": [f.name for f, _p in plains],
             "files": sum(m.file_count() for m in expected.values()),
-            "next": "delete the .plain folders by hand once you are sure",
+            "next": "delete these .plain folders once you are sure: " + ", ".join(repr(p) for _f, p in plains),
         }
     )
 

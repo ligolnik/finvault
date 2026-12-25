@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.18 — 2026-12-25
+
+### Fixed
+
+Findings 20, 28 and 30 from the Codex review of 0.1.15 (with Claude review findings 8 and 14). Each has a regression test that fails on the old code.
+
+- A disk-full or permission error ended in a Python traceback with no JSON, no hint and no word on whether a sweep had got partway. finvault now reports it like any other error: exit 1, JSON with `ok: false` and the path when known, and a hint by cause ("free up disk space on the volume containing …", "fix the permissions on …"). `lock`, `sweep` and `restore-history` add that part of the work may have finished and to run `finvault status`.
+- Two warnings from failed `hc ls` and `hc get` calls printed `hc`'s text raw, so control characters reached the terminal. They now go through the same escaped warning path as everything else.
+- `archive`'s refusal for two folders with the same name said to "rename one folder", which made the next run skip that folder and still say to delete the `.plain` folders. It now says to archive those folders separately by hand, and the success message names exactly the `.plain` folders it verified: "delete these .plain folders once you are sure: …".
+
 ## 0.1.17 — 2026-12-25
 
 ### Fixed

@@ -85,6 +85,9 @@ Vaults never share images, checksum lists, archives or passphrases. Locking one 
 
 Every command prints plain text when stdout is a terminal, and JSON when it is piped or captured
 (scripts and agents). `--json` or `--text` picks one explicitly. Diagnostics always go to stderr.
+If a filesystem error stops a command, it exits `1`. The JSON includes `ok: false`, `error`, a recovery
+`hint` and the affected `path` when known. After a failed `lock`, `sweep` or `restore-history`, some work
+may already have finished. Fix the reported problem and run `finvault status` to see what's left.
 
 ```console
 $ finvault status
@@ -100,7 +103,7 @@ Waiting to be swept: 3 history lines, 1 paste file
 |---|---|
 | `finvault init <name>` | Create the encrypted image for a folder in `<state_dir>/images/` (mode 700). Asks for the passphrase. On the first image it asks twice (12 characters minimum). Later images must use the same one: it is checked against an existing image, locked or unlocked. |
 | `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
-| `finvault archive` | Build a read-only, encrypted, compressed image of every `.plain` folder in `<state_dir>/archive/`, check the image and recheck the originals. |
+| `finvault archive` | Build a read-only, encrypted, compressed image in `<state_dir>/archive/` from the folders found at each configured `<path>.plain`, check the image, recheck the originals and list them in `next`. |
 | `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Set each mountpoint from 000 to 700 and check that it is empty immediately before attaching its image. |
 | `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image, and set each mountpoint to mode 000. Exits `1` if vault traces were written while the images closed: history lines, pastes, backups for the vault's sessions, matching scratch folders or leftover temp files (`written_while_locking`), or a folder it could no longer read to check (`unreadable`). Unlock and lock again. On a vault that is already closed it still checks the shared files and reports what is outside under `traces_outside`. Unlock, then lock to sweep them; if the sweep's archive folder has no image yet, `init` and `migrate` it first. Also exits `1`, listing it under `not_mode_000`, when any closed folder is not mode 000; run `lock` again. |
 | `finvault status` | Which images are unlocked, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
@@ -120,8 +123,12 @@ contents only. `verify` does not check resource forks or extended attributes.
 1. Quit every program using the folder.
 2. `finvault init <name>`
 3. `finvault migrate <name>`. The original stays at `<path>.plain`.
-4. Repeat for each folder, then run `finvault archive` for a one-time encrypted copy of all `.plain` folders.
-5. Once you've checked everything works, delete the `.plain` folders by hand. finvault never does.
+4. Repeat for each folder, then run `finvault archive` for a one-time encrypted copy of the originals.
+5. Once you've checked everything works, delete only the originals listed by the verified archive. finvault never deletes them.
+
+If two originals share a name, such as `one/Docs.plain` and `two/Docs.plain`, the archive can't hold
+both. Make separate encrypted backups by hand and verify each copy. Renaming just a `.plain` folder
+makes `finvault archive` skip it.
 
 `migrate` refuses hard-linked files and lists their names. Replace extra names with
 copies or symlinks before migrating. A hard link outside the folder would keep the

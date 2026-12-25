@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
 import subprocess
 import unittest
+from contextlib import redirect_stderr
 from typing import Any
 from unittest import mock
 
@@ -107,6 +110,31 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(size_mb(0), 1)
         self.assertEqual(size_mb(1 << 20), 1)
         self.assertEqual(size_mb((1 << 20) + 1), 2)
+
+
+class HcWarningTest(unittest.TestCase):
+    def test_hc_ls_warning_escapes_stderr(self) -> None:
+        failed = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"problem\x1b[2J\rFORGED\n")
+        err = io.StringIO()
+        with mock.patch("finvault.platform.subprocess.run", return_value=failed), redirect_stderr(err):
+            self.assertIsNone(MacPlatform().hc_terminals())
+        self.assertEqual(err.getvalue(), "finvault: warning: hc ls failed: problem\\x1b[2J\\x0dFORGED\n")
+
+    def test_hc_get_warnings_escape_terminal_addresses(self) -> None:
+        address = "t1\x1b[2J\n\u202e"
+        listing = json.dumps({"terminals": [{"address": address, "cwd": "/elsewhere"}]}).encode()
+        listed = subprocess.CompletedProcess(args=[], returncode=0, stdout=listing, stderr=b"")
+        for code in (1, 0):
+            err = io.StringIO()
+            invalid = subprocess.CompletedProcess(args=[], returncode=code, stdout=b"bad JSON", stderr=b"")
+            with (
+                self.subTest(code=code),
+                mock.patch("finvault.platform.subprocess.run", side_effect=[listed, invalid]),
+                redirect_stderr(err),
+            ):
+                self.assertEqual(MacPlatform().hc_terminals(), [Terminal(address, "/elsewhere")])
+                self.assertIn("finvault: warning: hc get t1\\x1b[2J\\x0a\\u202e", err.getvalue())
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
 
 
 class PassphraseTransportTest(unittest.TestCase):

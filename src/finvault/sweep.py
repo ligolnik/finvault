@@ -584,6 +584,16 @@ def _read_tail(fd: int, offset: int) -> bytes:
     return b"".join(chunks)
 
 
+def _append_history(path: str, data: bytes, mode: int) -> None:
+    """Keep the destination for the CLI when a write or fsync reports only a file descriptor error."""
+    try:
+        append_fsync(path, data, mode)
+    except OSError as exc:
+        if exc.filename is None:
+            exc.filename = path
+        raise
+
+
 def _commit_history(
     path: str,
     stamp: FileStamp,
@@ -612,7 +622,7 @@ def _commit_history(
         if file_stamp(path) != stamp:
             raise ConcurrentChangeError(path)
         if add:
-            append_fsync(archive_file, b"".join(add), FILE_MODE)
+            _append_history(archive_file, b"".join(add), FILE_MODE)
         old_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             st = os.fstat(old_fd)
@@ -635,6 +645,8 @@ def _commit_history(
     try:
         fsync_dir(os.path.dirname(path))
     except OSError as exc:
+        if exc.filename is None:
+            exc.filename = os.path.dirname(path)
         failures.append(exc)
     late = split_lines(tail)
     if late:
@@ -654,23 +666,23 @@ def _save_late_lines(path: str, mode: int, archive_file: str, kept: list[bytes],
     failures: list[OSError] = []
     if kept:
         try:
-            append_fsync(path, b"".join(kept), mode)
+            _append_history(path, b"".join(kept), mode)
         except OSError as exc:
             failures.append(exc)
             # Park them inside the vault rather than lose them; restore-history returns them.
             overflow = os.path.join(os.path.dirname(archive_file), ARCHIVE_OVERFLOW)
             try:
                 trim_partial_line(overflow)
-                append_fsync(overflow, b"".join(ensure_newline(line) for line in kept), FILE_MODE)
+                _append_history(overflow, b"".join(ensure_newline(line) for line in kept), FILE_MODE)
             except OSError as again:
                 failures.append(again)
     if vaulted:
         try:
-            append_fsync(archive_file, b"".join(new_archive_lines(read_lines(archive_file), vaulted)), FILE_MODE)
+            _append_history(archive_file, b"".join(new_archive_lines(read_lines(archive_file), vaulted)), FILE_MODE)
         except OSError as exc:
             failures.append(exc)
             try:
-                append_fsync(path, b"".join(vaulted), mode)
+                _append_history(path, b"".join(vaulted), mode)
             except OSError as again:
                 failures.append(again)
     return failures

@@ -9,6 +9,8 @@ Findings 1, 2 and 18 from the Claude review of 0.1.15. Each has a regression tes
 - Sessions started in a vault subfolder or a worktree were missed, so their edit backups stayed outside. The sweep now also finds sessions by the working folder their transcript records. A transcript folder for such a session that isn't inside a vault is reported, and `lock` exits 1 after closing.
 - Scratch folders in the numbered `s/<id>` layout were never cleaned. Those a vault transcript names are now counted and deleted; other numbered folders are left alone.
 - MCP server logs, per-session environment folders and session process records were left outside. Matching ones are now archived under their keys; a record whose process is still running is warned about and left in place.
+- Two project paths that Claude Code encodes to the same folder name (`/work-a/Docs` and `/work_a/Docs`) could have one project's MCP logs and scratch folders swept into the other's vault. Those stores now move only when every transcript in the folder belongs to this vault; mixed or missing evidence is a `problem` and `lock` keeps the vault open.
+
 ## 0.1.24 — 2026-12-25
 
 ### Fixed
@@ -46,6 +48,7 @@ Findings 10 (option A), 11, 19 and 27 from the Codex review of 0.1.15 (with Clau
 - A paste that changed during its copy left the partial copy under its final name and the full one as `.1`, and `restore-history` brought back the partial one. A copy now gets its final name only once the source is confirmed unchanged.
 - Ctrl-C or a termination signal between the history swap and saving the late lines lost those lines. Both signals are now held off for that stretch and delivered afterwards. The README lists a crash or power cut in that window as a known limit.
 - Exit 5 said "nothing was changed" after an earlier pass had already moved lines, and a retried `lock` reported only its last pass. Totals now add up across passes, and exit 5 says what was moved before the file kept changing ("partly swept: …; run finvault lock again to finish").
+
 ## 0.1.21 — 2026-12-25
 
 ### Fixed
@@ -58,6 +61,7 @@ Findings 8, 9, 13, 14, 15 and 22 from the Codex review of 0.1.15. Each has a reg
 - `restore-history` could trim a file through a symlinked archive folder; it now checks the whole archive path first.
 - Scratch cleanup deleted any matching entry, files included, and followed a symlinked `scratch_root`. It now deletes only real directories, warns about other matches and refuses a linked root.
 - The README lists three deferred limits: the sweep keeps only file contents, mode and times of backups and pastes (no resource forks or extended attributes); a paste that becomes shared in the split second of the history rewrite is moved into the vault, and two vaults can't each restore one shared paste; images are sized at `init`.
+
 ## 0.1.20 — 2026-12-25
 
 ### Fixed
@@ -67,6 +71,7 @@ Finding 5 from the Codex review of 0.1.15. Each case has a regression test that 
 - The sweep compared history `project` paths with the vault folders as text, so a line recorded under another spelling of the same folder (different capitalization on a case-insensitive volume, the other Unicode form of an accented name, or a symlink) wasn't swept, and `lock` exited 0 with the prompt and its paste readable outside. Paths are now matched by what they point to on disk: symlinks resolved, case ignored when the volume ignores case, Unicode forms treated as equal, and folders that no longer exist compared from their nearest existing parent.
 - With `~/.claude` (or its projects folder) reached through a symlink, a vault session's edit backups weren't found. Session discovery now uses the same matching.
 - The after-close check uses the identities captured before closing, so an alias that disappears as the images close still counts as the vault.
+
 ## 0.1.19 — 2026-12-25
 
 ### Fixed

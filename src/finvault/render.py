@@ -271,7 +271,9 @@ def _lock(payload: dict[str, object], view: _View) -> Lines:
         out += _traces(late, view)
     outside = as_dict(payload.get("traces_outside"))
     if outside:
-        out.append("Vault traces outside the vault:")
+        out.append(
+            "Sweep verification incomplete:" if outside.keys() == {"unverified"} else "Vault traces outside the vault:"
+        )
         out += _traces(outside, view)
     not_000 = _strs(payload.get("not_mode_000"))
     if not_000:

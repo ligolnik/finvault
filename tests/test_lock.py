@@ -195,11 +195,94 @@ class LockSweepTest(VaultTestBase):
         vault.migrate(cfg, deps, "sessions")
         return cfg, platform, deps
 
-    def test_closed_retry_remembers_pastes_and_backups_until_an_unlocked_sweep(self) -> None:
-        cfg, platform, deps = self.with_project()
+    def write_vault_paste(self, cfg: Config) -> Path:
         line = {"project": cfg.folder("docs").path, "pastedContents": {"1": {"contentHash": "h"}}}
         self.write("claude/history.jsonl", json.dumps(line) + "\n")
-        paste = Path(self.write("claude/paste-cache/h.txt", "private paste"))
+        return Path(self.write("claude/paste-cache/h.txt", "private paste"))
+
+    def test_closed_retry_requires_verification_after_mount_listing_fails(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        paste = self.write_vault_paste(cfg)
+        detach = platform.detach
+
+        def recreate(device: str) -> None:
+            detach(device)
+            paste.write_text("private paste")
+            os.chmod(cfg.mnt_dir, 0)
+
+        try:
+            with mock.patch.object(platform, "detach", side_effect=recreate), self.assertRaises(FinvaultError) as ctx:
+                vault.lock(cfg, deps)
+            self.assertIn(cfg.mnt_dir, ctx.exception.message)
+            self.assertEqual(platform.mounts, {})
+        finally:
+            os.chmod(cfg.mnt_dir, 0o700)
+        self.assertEqual(paste.read_text(), "private paste")
+        retry = vault.lock(cfg, deps)
+        self.assertEqual(retry.exit_code, 1, retry.data)
+        self.assertEqual(retry.data["traces_outside"], {"unverified": [cfg.folder("docs").path]})
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(paste.exists())
+        self.assertFalse(Path(cfg.state_dir, "pending-sweep.json").exists())
+
+    def test_lock_requires_a_durable_verification_marker_before_detaching(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        mounts = platform.mounts.copy()
+        with (
+            mock.patch.object(vault, "write_temp_beside", side_effect=PermissionError()),
+            self.assertRaises(FinvaultError) as ctx,
+        ):
+            vault.lock(cfg, deps)
+        self.assertIn("pending-sweep.json", ctx.exception.message)
+        self.assertIn("permissions", ctx.exception.hint)
+        self.assertEqual(platform.mounts, mounts)
+
+    def test_lock_requires_an_unlocked_sweep_when_archive_is_mounted_elsewhere(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        paste = self.write_vault_paste(cfg)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(paste.exists())
+        paste.write_text("private paste")
+        docs = cfg.folder("docs")
+        elsewhere = self.path("elsewhere")
+        os.mkdir(elsewhere)
+        platform.attach(cfg.image_path(docs), elsewhere, PASSPHRASE)
+        warnings: list[str] = []
+        out = vault.lock(cfg, replace(deps, warn=warnings.append))
+        self.assertEqual(platform.mounts, {})
+        self.assertEqual(paste.read_text(), "private paste")
+        self.assertEqual(out.exit_code, 1, out.data)
+        self.assertEqual(out.data["traces_outside"], {"unverified": [docs.path]})
+        self.assertIn("unlock, then lock", str(warnings))
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 1)
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(paste.exists())
+        self.assertFalse(Path(cfg.state_dir, "pending-sweep.json").exists())
+
+    def test_misplaced_project_needs_verification_even_with_the_archive_open(self) -> None:
+        cfg, platform, deps = self.with_project()
+        project = cfg.folder("sessions")
+        image = cfg.image_path(project)
+        platform.detach(platform.devices[image])
+        elsewhere = self.path("elsewhere")
+        os.mkdir(elsewhere)
+        platform.attach(image, elsewhere, PASSPHRASE)
+        backup = Path(self.write("claude/file-history/old/backup", "private backup"))
+        out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 1, out.data)
+        self.assertEqual(out.data["traces_outside"], {"unverified": [project.path]})
+        self.assertEqual(platform.mounts, {})
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 1)
+        self.assertTrue(backup.exists())
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(backup.exists())
+
+    def test_closed_retry_remembers_pastes_and_backups_until_an_unlocked_sweep(self) -> None:
+        cfg, platform, deps = self.with_project()
+        paste = self.write_vault_paste(cfg)
         backup = Path(self.write("claude/file-history/old/backup", "private backup"))
         detach = platform.detach
 

@@ -227,9 +227,13 @@ def _status(payload: dict[str, object], view: _View) -> Lines:
         elif f.get("unlocked") is True:
             busy = _int(f.get("busy_processes"))
             state = "UNLOCKED" + (f", {_plural(busy, 'process')} busy" if busy else "")
+        elif f.get("migrated") is False:
+            state = "not migrated (image exists, files still plain)"
         else:
             state = "locked" + (" (mode 000)" if f.get("mountpoint_mode") == "0o0" else "")
         out.append(f"  {name}  {state}  {view.path(f.get('path'))}")
+        if f.get("next"):
+            out.append(f"  {' ' * width}  Next: {f['next']}")
         if f.get("plain_copy") is True:
             out.append(f"  {' ' * width}  plain copy still at {view.path(f.get('path'))}.plain")
     out += _terminals(payload.get("terminals"), view)
@@ -250,6 +254,10 @@ def _status(payload: dict[str, object], view: _View) -> Lines:
 
 def _lock(payload: dict[str, object], view: _View) -> Lines:
     out: Lines = []
+    if payload.get("interrupted"):
+        closed = ", ".join(_strs(payload.get("closed"))) or "none"
+        still_open = ", ".join(_strs(payload.get("still_open"))) or "none"
+        out.append(f"interrupted: closed {closed}; still open: {still_open}. Run finvault lock again to finish")
     failed = _dicts(payload.get("failed"))
     busy = [str(item.get("name")) for item in failed if item.get("busy")]
     if busy:
@@ -316,6 +324,13 @@ def _init(payload: dict[str, object], view: _View) -> Lines:
     return [f"{payload.get('name')}: {payload.get('reason')}", f"  {view.path(payload.get('image'))}"]
 
 
+def _resize(payload: dict[str, object], view: _View) -> Lines:
+    return [
+        f"Resized the image for {payload.get('name')} from {payload.get('old_size_mb')} MB "
+        f"to {payload.get('new_size_mb')} MB"
+    ]
+
+
 def _migrate(payload: dict[str, object], view: _View) -> Lines:
     return [
         f"Moved {payload.get('name')} into its image: {_plural(_int(payload.get('files')), 'file')}",
@@ -370,6 +385,7 @@ RENDERERS: dict[str, Callable[[dict[str, object], _View], Lines]] = {
     "lock": _lock,
     "unlock": _unlock,
     "init": _init,
+    "resize": _resize,
     "migrate": _migrate,
     "archive": _archive,
     "verify": _verify,

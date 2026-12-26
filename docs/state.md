@@ -19,9 +19,12 @@ Each vault's config sets `state_dir`. Everything the vault owns lives there:
 Two vaults on one Mac use two configs with two different `state_dir`s. They
 share no images, checksum lists, archives or passphrases.
 
+`resize` reads the size limits from the closed sparse bundle and changes its
+cap in place. The config and state marker remain unchanged.
+
 ## Command lock (`<state_dir>/command.lock`)
 
-`init`, `migrate`, `archive`, `unlock`, `lock`, `sweep` without `--dry-run` and
+`init`, `resize`, `migrate`, `archive`, `unlock`, `lock`, `sweep` without `--dry-run` and
 `restore-history` hold an exclusive, non-blocking `flock` for the whole command.
 If another command holds it, the new command exits `3`. `status`, `verify` and
 `sweep --dry-run` take no lock.
@@ -82,7 +85,8 @@ lists of names or paths, never prompts, session titles, keys or file contents.
   the sweep archive folder's path. If images are mounted elsewhere, it
   records their configured paths instead and closes them without sweeping.
   If the write fails, lock leaves the images open.
-- An interrupted check or `--skip-sweep` leaves verification pending. A closed
+- An interrupted check or `--skip-sweep` leaves verification pending. Ctrl-C
+  during detach preserves `unverified` even when lock records late writes. A closed
   retry reports `unverified` until an unlocked sweep can check the shared files.
   When the check finishes, lock replaces the temporary entry with any traces
   it found. A failed lock preserves all earlier entries. A closed retry checks
@@ -169,6 +173,11 @@ files. `verify` leaves this folder out of both the checksum list and the folder 
 - `session-data/sessions/<pid>.json` contains a vault session's record after its process exits.
   Matching `<pid>.<hex>.key` files go beside it. Keys move first so an interrupted sweep can still
   identify the session from the shared record.
+
+Hard links within or between `file-history` and `session-data` point to one archived copy.
+Every name must be selected for archiving. A name in scratch, a live record or key, or any
+other name outside the move set blocks the sweep. The sweep verifies all the links and the
+contents of the archived copy before removing any source in the group.
 
 `restore-history` leaves backups and `session-data` in the archive. Scratch folders are deleted
 without an archive copy. Before each project image closes, lock checks its transcripts again

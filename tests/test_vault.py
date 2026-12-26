@@ -93,6 +93,39 @@ class InitMigrateTest(VaultTestBase):
         vault.init(cfg, deps, "docs")
         self.assertFalse(vault.init(cfg, deps, "docs").data["created"])
 
+    def test_resize_checks_the_image_and_size_before_prompting(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        prompt = mock.Mock(return_value="unexpected")
+        deps = replace(deps, ask_passphrase=prompt)
+        with self.assertRaises(FinvaultError) as ctx:
+            vault.resize(cfg, deps, "docs", "50g")
+        self.assertIn("finvault lock", ctx.exception.hint)
+        vault.lock(cfg, deps)
+        for bad in ("0g", "1.5g", "10gb", "1G", "1t\n", "9" * 5000 + "m"):
+            with self.subTest(size=bad), self.assertRaises(FinvaultError):
+                vault.resize(cfg, deps, "docs", bad)
+        with self.assertRaises(FinvaultError) as ctx:
+            vault.resize(self.vault_config("b"), deps, "notes", "1t")
+        self.assertIn("finvault init notes", ctx.exception.hint)
+        prompt.assert_not_called()
+        self.assertNotIn("resize", [call[0] for call in platform.calls])
+
+    def test_resize_refuses_below_current_use_and_wrong_passphrase(self) -> None:
+        cfg = self.vault_config()
+        platform = FakePlatform()
+        deps = fake_deps(platform)
+        vault.init(cfg, deps, "docs")
+        image = cfg.image_path(cfg.folder("docs"))
+        platform.limits[image] = (65, 1024)
+        with self.assertRaises(FinvaultError) as ctx:
+            vault.resize(cfg, deps, "docs", "64m")
+        self.assertIn("65m", ctx.exception.hint)
+        with self.assertRaisesRegex(FinvaultError, "wrong passphrase"):
+            vault.resize(cfg, fake_deps(platform, "wrong"), "docs", "50g")
+        self.assertNotIn("resize", [call[0] for call in platform.calls])
+        # A failed initial copy also needs a way to grow its still-closed image.
+        self.assertEqual(vault.resize(cfg, deps, "docs", "1t").data["new_size_mb"], 1024**2)
+
     def test_second_image_must_use_the_same_passphrase(self) -> None:
         cfg = self.vault_config()
         platform = FakePlatform()
@@ -142,7 +175,7 @@ class InitMigrateTest(VaultTestBase):
         deps = fake_deps(platform)
         vault.init(cfg, deps, "docs")
 
-        def bad_rsync(src: str, dst: str) -> None:
+        def bad_rsync(src: str, dst: str, name: str = "<name>") -> None:
             FakePlatform.rsync(platform, src, dst)
             Path(dst, "report.txt").write_text("corrupted")
 
@@ -340,7 +373,7 @@ class MigrationSafetyTest(VaultTestBase):
             os.utime(self.docs / name, ns=(edited, folder_birth if name == "sub" else birth))
             os.utime(self.docs / name, ns=(edited, edited))
 
-        def lossy_copy(src: str, dst: str) -> None:
+        def lossy_copy(src: str, dst: str, _name: str) -> None:
             FakePlatform.rsync(self.platform, src, dst)
             for name in ("sub/data.csv", "sub"):
                 os.utime(Path(dst, name), ns=(edited, edited - 123_456_789))
@@ -470,7 +503,7 @@ class MigrationSafetyTest(VaultTestBase):
         self.deps.warn = warnings.append
         (self.docs / "old").write_text("data")
 
-        def copy_then_rename(src: str, dst: str) -> None:
+        def copy_then_rename(src: str, dst: str, name: str = "<name>") -> None:
             FakePlatform.rsync(self.platform, src, dst)
             (self.docs / "old").rename(self.docs / "new")
 
@@ -491,7 +524,7 @@ class MigrationSafetyTest(VaultTestBase):
         self.assertEqual((self.plain / "new").read_text(), "data")
 
     def test_an_edit_during_the_copy_stops_before_the_rename_and_a_retry_succeeds(self) -> None:
-        def copy_then_edit(src: str, dst: str, *, delete: bool = False) -> None:
+        def copy_then_edit(src: str, dst: str, name: str = "<name>", *, delete: bool = False) -> None:
             FakePlatform.rsync(self.platform, src, dst, delete=delete)
             with open(self.docs / "report.txt", "a") as fh:
                 fh.write(" edited")
@@ -644,7 +677,7 @@ class MigrationSafetyTest(VaultTestBase):
         self.assertEqual((self.content / "unknown").read_text(), "not ours to delete")
 
     def test_a_busy_refusal_after_the_copy_leaves_the_image_retryable(self) -> None:
-        def copy_then_open(src: str, dst: str, *, delete: bool = False) -> None:
+        def copy_then_open(src: str, dst: str, name: str = "<name>", *, delete: bool = False) -> None:
             FakePlatform.rsync(self.platform, src, dst, delete=delete)
             self.platform.busy[os.path.realpath(src)] = [Process(77, "editor", [src])]
 
@@ -1721,6 +1754,7 @@ class CommandOverlapTest(VaultTestBase):
             self.assertTrue(vault.init(other, deps, "docs").data["created"])
             for name, command in (
                 ("init", lambda: vault.init(cfg, deps, "docs")),
+                ("resize", lambda: vault.resize(cfg, deps, "docs", "50g")),
                 ("migrate", lambda: vault.migrate(cfg, deps, "notes")),
                 ("archive", lambda: vault.archive(cfg, deps)),
                 ("unlock", lambda: vault.unlock(cfg, deps)),
@@ -1748,7 +1782,7 @@ class CommandOverlapTest(VaultTestBase):
         vault.migrate(cfg, deps, "docs")
         vault.init(cfg, deps, "notes")
 
-        def try_lock_then_copy(src: str, dst: str) -> None:
+        def try_lock_then_copy(src: str, dst: str, name: str = "<name>") -> None:
             with self.assertRaises(FinvaultError) as ctx:
                 vault.lock(cfg, deps)
             self.assertEqual(ctx.exception.exit_code, EXIT_BUSY)
@@ -1978,6 +2012,55 @@ class CliTest(VaultTestBase):
         self.assertIn("config.example.toml", str(payload["hint"]))
         self.assertIn("what to do", err)
 
+    def test_resize_reports_the_actual_caps_and_stays_locked(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        vault.lock(cfg, deps)
+        folder = cfg.folder("docs")
+        image = cfg.image_path(folder)
+        platform.limits[image] = (16, 4096)
+        prompt = mock.Mock(wraps=deps.ask_passphrase)
+        with mock.patch.object(cli, "load_config", return_value=cfg):
+            code, payload, err = self.run_cli(["resize", "docs", "50g"], replace(deps, ask_passphrase=prompt))
+        self.assertEqual((code, err), (0, ""))
+        prompt.assert_called_once_with()
+        self.assertEqual(payload["name"], "docs")
+        self.assertEqual(payload["old_size_mb"], 4096)
+        self.assertEqual(payload["new_size_mb"], 51200)
+        self.assertIn(("resize", image, "50g"), platform.calls)
+        self.assertEqual(mode(folder.path), 0)
+        self.assertEqual(platform.mounts, {})
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.verify(cfg, deps).exit_code, 0)
+
+    def test_interrupted_lock_reports_closed_and_open_images(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        assert cfg.sweep
+        cfg = replace(cfg, sweep=replace(cfg.sweep, archive_folder="notes"))
+        detach = platform.detach
+
+        def interrupt_second(device: str) -> None:
+            if len(platform.mounts) == 1:
+                raise KeyboardInterrupt
+            detach(device)
+
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch.object(platform, "detach", side_effect=interrupt_second),
+        ):
+            try:
+                code, payload, err = self.run_cli(["lock", "--json"], deps)
+            except KeyboardInterrupt:
+                self.fail("lock let KeyboardInterrupt escape")
+        self.assertEqual(code, 130)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["interrupted"])
+        self.assertEqual(payload["closed"], ["docs"])
+        self.assertEqual(payload["still_open"], ["notes"])
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(mode(cfg.folder("docs").path), 0)
+        self.assertNotEqual(mode(cfg.folder("notes").path), 0)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+
     def test_archive_only_recommends_deleting_verified_originals(self) -> None:
         # A comma in a path must not make it look like two separate deletion targets.
         cfg = replace(
@@ -2012,11 +2095,60 @@ class CliTest(VaultTestBase):
         self.assertEqual(payload["command"], "lock")
         self.assertEqual(payload["path"], archive)
         self.assertIn("No space left", str(payload["error"]))
+        self.assertIn("the image for docs is full", str(payload["hint"]))
+        self.assertIn("finvault resize docs", str(payload["hint"]))
         self.assertIn("free up disk space on", str(payload["hint"]))
         self.assertIn("part of the work may have finished", str(payload["hint"]))
         self.assertIn("run finvault status", str(payload["hint"]))
         self.assertIn(str(payload["hint"]), err)
         self.assertEqual(Path(history).read_text(), line)
+        self.assertEqual(len(platform.mounts), 2)
+
+    def test_full_archive_copy_names_the_image_even_without_an_error_path(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        assert cfg.sweep
+        cfg = replace(cfg, sweep=replace(cfg.sweep, archive_folder="notes"))
+        entry = {"project": cfg.folder("docs").path, "pastedContents": {"1": {"contentHash": "h"}}}
+        self.write("claude/history.jsonl", json.dumps(entry) + "\n")
+        paste = Path(self.write("claude/paste-cache/h.txt", "private"))
+        for command in ("sweep", "lock"):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(cli, "load_config", return_value=cfg),
+                mock.patch("finvault.sweep.shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "full")),
+            ):
+                code, payload, err = self.run_cli([command], deps)
+                self.assertEqual(code, 1)
+                self.assertIn("the image for notes is full", str(payload["hint"]))
+                self.assertIn("finvault resize notes <bigger size>", err)
+                self.assertIn("lock --skip-sweep", err)
+                self.assertIn(cfg.folder("notes").path, str(payload["path"]))
+                self.assertEqual(paste.read_text(), "private")
+                self.assertEqual(len(platform.mounts), 2)
+
+    def test_disk_full_outside_the_vault_does_not_suggest_resize(self) -> None:
+        cfg, _platform, deps = self.setup_vault()
+        path = cfg.folder("docs").path + ".plain/note"
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch.object(vault, "sweep", side_effect=OSError(errno.ENOSPC, "full", path)),
+        ):
+            code, payload, _err = self.run_cli(["sweep"], deps)
+        self.assertEqual(code, 1)
+        self.assertIn("free up disk space", str(payload["hint"]))
+        self.assertNotIn("resize", str(payload["hint"]))
+
+    def test_full_image_when_creating_the_archive_points_to_resize(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        self.write("claude/history.jsonl", line(cfg.folder("docs").path, 1))
+        with (
+            mock.patch.object(cli, "load_config", return_value=cfg),
+            mock.patch.object(sw, "ensure_dir_inside", side_effect=OSError(errno.ENOSPC, "full")),
+        ):
+            code, payload, _err = self.run_cli(["lock"], deps)
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["path"], cfg.sweep_archive_dir())
+        self.assertIn("finvault resize docs", str(payload["hint"]))
         self.assertEqual(len(platform.mounts), 2)
 
     def test_sweep_reports_a_sync_failure_after_history_was_archived(self) -> None:

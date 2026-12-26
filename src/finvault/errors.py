@@ -12,6 +12,7 @@ EXIT_USAGE = 2
 EXIT_BUSY = 3
 EXIT_MISMATCH = 4
 EXIT_CONCURRENT_CHANGE = 5
+EXIT_INTERRUPTED = 130
 
 
 def warn(message: str) -> None:

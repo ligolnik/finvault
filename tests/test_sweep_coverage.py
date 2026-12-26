@@ -276,6 +276,110 @@ class SweepCoverageTest(VaultTestBase):
             Path(self.write(f"claude/sessions/{pid}.a1B2.key", "key")),
         )
 
+    def test_preserves_links_across_owned_stores_and_moves_keys_before_records(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.vault_project(self.encoded)
+        record, key = self.record(42, "inside")
+        backup = Path(self.settings.file_history, "inside/edit")
+        env = Path(self.settings.session_env, "inside/vars")
+        log = self.cache / self.encoded / "mcp-logs-server/log"
+        for path in (backup, env, log):
+            path.parent.mkdir(parents=True)
+            os.link(key, path)
+        os.link(record, env.parent / "record")
+        self.assertEqual(self.pending()["problems"], [])
+        rename = os.rename
+
+        def check_order(src: str, dst: str) -> None:
+            if src == str(record):
+                self.assertFalse(key.exists())
+                self.assertTrue((self.archive / "session-data/sessions" / key.name).exists())
+            rename(src, dst)
+
+        with mock.patch.object(sw.os, "rename", side_effect=check_order):
+            out = vault.sweep(self.cfg, self.deps, dry_run=False)
+        for field in ("file_history_folders", "mcp_log_folders", "session_env_folders", "session_records"):
+            self.assertEqual(out.data[field], 1)
+        self.assertFalse(any(p.exists() for p in (backup, env, log, key, record)))
+        data = self.archive / "session-data"
+        saved = data / "sessions" / key.name
+        self.assertEqual(saved.read_text(), "key")
+        self.assertEqual(saved.stat().st_nlink, 4)
+        self.assertTrue(saved.samefile(self.archive / "file-history/inside/edit"))
+        self.assertTrue(saved.samefile(data / "session-env/inside/vars"))
+        self.assertTrue(saved.samefile(data / "mcp-logs" / log.relative_to(self.cache)))
+        self.assertTrue((data / "sessions" / record.name).samefile(data / "session-env/inside/record"))
+
+    def test_live_or_other_project_links_cannot_authorize_a_move(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.transcript(self.encoded, "other", self.path("work_a", "Docs"))
+        self.vault_project(self.encoded)
+        record, key = self.record(42, "inside")
+        env = Path(self.settings.session_env, "inside/vars")
+        env.parent.mkdir(parents=True)
+        os.link(key, env)
+        self.platform.parents[42] = 1
+        with self.assertRaises(FinvaultError):
+            vault.lock(self.cfg, self.deps)
+        self.assertTrue(key.samefile(env))
+        self.platform.parents.clear()
+        outside = Path(self.settings.file_history, "other/edit")
+        outside.parent.mkdir(parents=True)
+        os.link(key, outside)
+        self.assertIn("only 2 in the sweep", str(self.pending()["problems"]))
+        with self.assertRaises(FinvaultError):
+            vault.lock(self.cfg, self.deps)
+        self.assertTrue(record.exists())
+        self.assertTrue(key.samefile(outside))
+        self.assertTrue(key.samefile(env))
+        self.assertFalse(self.archive.exists())
+
+    def test_linked_key_rechecks_pid_before_claiming_any_name(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.vault_project(self.encoded)
+        record, key = self.record(42, "inside")
+        backup = Path(self.settings.file_history, "inside/edit")
+        backup.parent.mkdir(parents=True)
+        os.link(key, backup)
+        roots = self.cfg.vault_paths()
+        plan = sw.plan_sweep(self.settings, roots, process_table=self.platform.process_parents)
+        self.assertTrue(plan.is_complete(), plan.problems)
+        self.platform.parents[42] = 1
+        with self.assertRaises(ConcurrentChangeError):
+            sw.apply_sweep(plan, self.settings, str(self.archive), self.docs, roots)
+        self.assertTrue(record.is_file())
+        self.assertTrue(key.samefile(backup))
+
+    def test_circular_record_links_cannot_move_keys_before_their_records(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.vault_project(self.encoded)
+        first, first_key = self.record(42, "inside")
+        second, second_key = self.record(43, "inside")
+        first_key.unlink()
+        second_key.unlink()
+        os.link(first, second_key)
+        os.link(second, first_key)
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        self.assertIn("Replace those links with copies", str(caught.exception.details["problems"]))
+        self.assertTrue(first.samefile(second_key))
+        self.assertTrue(second.samefile(first_key))
+        self.assertFalse(self.archive.exists())
+
+    def test_numbered_scratch_link_is_not_an_archived_name(self) -> None:
+        scratch = Path(self.write("scratch/s/123/scratchpad/notes", "keep"))
+        self.transcript(self.encoded, "inside", self.docs, str(scratch))
+        self.vault_project(self.encoded)
+        env = Path(self.settings.session_env, "inside/vars")
+        env.parent.mkdir(parents=True)
+        os.link(scratch, env)
+        self.assertEqual(self.pending()["scratch_folders"], 1)
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        self.assertIn("only 1 in the sweep", str(caught.exception.details["problems"]))
+        self.assertTrue(scratch.samefile(env))
+        self.assertFalse(self.archive.exists())
+
     def test_archives_only_vault_logs_environments_and_stale_session_records(self) -> None:
         self.transcript(self.encoded, "inside", self.docs)
         self.vault_project(self.encoded)
@@ -389,6 +493,42 @@ class SweepCoverageTest(VaultTestBase):
         vault.unlock(self.cfg, self.deps)
         self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
         self.assertFalse(state.exists())
+
+    def test_interrupt_after_project_detach_keeps_pending_stores_and_sealed_mountpoints(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs, f"{self.scratch}/123/scratchpad")
+        self.vault_project(self.encoded)
+        detach = self.platform.detach
+
+        def interrupt_last(device: str) -> None:
+            detach(device)
+            if not self.platform.mounts:
+                self.write("scratch/s/123/scratchpad/notes", "late")
+                self.write("claude/session-env/inside/vars", "late")
+                self.record(42, "inside")
+                (self.cache / self.encoded / "mcp-logs-server").mkdir(parents=True)
+                raise KeyboardInterrupt
+
+        with mock.patch.object(self.platform, "detach", side_effect=interrupt_last):
+            out = vault.lock(self.cfg, self.deps)
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(out.data["still_open"], [])
+        self.assertEqual(out.data["closed"], ["docs", "notes", "sessions"])
+        self.assertTrue(all(os.stat(f.path).st_mode & 0o777 == 0 for f in self.cfg.folders))
+        late = {
+            "scratch_folders": [str(self.scratch / "123")],
+            "session_env_folders": ["inside"],
+            "session_records": ["42.json"],
+            "mcp_log_folders": [self.encoded],
+        }
+        self.assertEqual(out.data["written_while_locking"], late)
+        state = Path(self.cfg.state_dir, "pending-sweep.json")
+        pending = {**late, "unverified": [self.docs]}
+        self.assertEqual(json.loads(state.read_text()), {"schema_version": 1, **pending})
+        self.assertEqual(vault.lock(self.cfg, self.deps).data["traces_outside"], pending)
+        vault.unlock(self.cfg, self.deps)
+        self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
+        self.assertFalse(state.exists())
+        self.assertEqual(self.pending()["problems"], [])
 
     def test_refresh_before_project_detach_finds_scratch_and_session_stores(self) -> None:
         (self.projects / self.encoded).mkdir(parents=True)

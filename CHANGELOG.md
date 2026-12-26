@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.26 — 2026-12-25
+
+### Added
+
+- `finvault resize <name> <size>` changes a closed image's size cap (finding 21 from the Codex review of 0.1.15, finding 6 from the Claude review). It checks the image's limits first and refuses a cap below what the image already holds. Errors from a full image now point to it.
+
+### Fixed
+
+Findings 7, 13 and 15 from the Claude review of 0.1.15. Each has a regression test that fails on the old code.
+
+- Swept edit backups that were hard links to each other were refused even when every name was being moved. Hard links are now kept when all their names move into the vault; a link to a file outside the sweep still blocks the move.
+- `status` misdescribed folders waiting to be migrated, and sweep previews warned about closed, protected project folders. Both now report only what needs action.
+- Ctrl-C during `lock` could leave a closed folder's mountpoint open and drop the pending check. Closed mountpoints are now set to mode 000 first, the pending check is kept, and `lock` reports which images closed and which are still open, exiting 130.
+
 ## 0.1.25 — 2026-12-25
 
 ### Fixed

@@ -471,6 +471,114 @@ class SweepFilesTest(TempDirTest):
         self.assertFalse(plan.is_complete())
         self.assertIn("abc@v1", plan.problems[0])
 
+    def test_backup_links_are_verified_before_any_source_is_removed(self) -> None:
+        s, roots, _lines = self.build()
+        first = Path(s.file_history, "sess-a/abc@v1")
+        second = first.parent / "nested/other"
+        second.parent.mkdir()
+        os.link(first, second)
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        plan = sw.plan_sweep(s, roots)
+        self.assertTrue(plan.is_complete(), plan.problems)
+        placed = Path(archive, "file-history/sess-a/abc@v1")
+        other = placed.parent / "nested/other"
+        real_sync = sw.fsync_dir
+
+        def replace_link(folder: str) -> None:
+            real_sync(folder)
+            if other.exists() and placed.exists():
+                other.unlink()
+                other.write_text("different")
+
+        with mock.patch.object(sw, "fsync_dir", side_effect=replace_link), self.assertRaises(ConcurrentChangeError):
+            sw.apply_sweep(plan, s, archive, roots[0], roots)
+        self.assertTrue(first.samefile(second))
+        self.assertEqual(first.read_text(), "backup")
+
+    def test_linked_backup_claim_preserves_a_replacement_at_the_last_rename(self) -> None:
+        s, roots, _lines = self.build()
+        first = Path(s.file_history, "sess-a/abc@v1")
+        second = first.parent / "other"
+        os.link(first, second)
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        replacement = self.write("replacement", "second save")
+        rename = os.rename
+
+        def change_then_rename(src: str, dst: str) -> None:
+            if src == str(second):
+                os.replace(replacement, second)
+            rename(src, dst)
+
+        with mock.patch.object(os, "rename", side_effect=change_then_rename), self.assertRaises(ConcurrentChangeError):
+            sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
+        self.assertEqual(first.read_text(), "backup")
+        self.assertEqual(second.read_text(), "second save")
+        self.assertEqual(sorted(os.listdir(first.parent)), ["abc@v1", "other"])
+
+    def test_backup_link_added_outside_after_the_plan_prevents_removal(self) -> None:
+        s, roots, _lines = self.build()
+        first = Path(s.file_history, "sess-a/abc@v1")
+        second = first.parent / "other"
+        os.link(first, second)
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        plan = sw.plan_sweep(s, roots)
+        self.assertTrue(plan.is_complete(), plan.problems)
+        os.link(first, self.path("outside"))
+        with self.assertRaises(FinvaultError):
+            sw.apply_sweep(plan, s, archive, roots[0], roots)
+        self.assertTrue(first.samefile(second))
+        self.assertFalse(sw.plan_sweep(s, roots).is_complete())
+
+    def test_partial_backup_link_copy_is_reused_on_retry(self) -> None:
+        s, roots, _lines = self.build()
+        first = Path(s.file_history, "sess-a/abc@v1")
+        second = first.parent / "other"
+        os.link(first, second)
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        archived = Path(archive, "file-history/sess-a")
+        link = os.link
+
+        def fail_second(src: str, dst: str, *, follow_symlinks: bool = True) -> None:
+            if Path(src).parent == archived and not Path(src).name.startswith(".finvault-"):
+                raise OSError("can't place second link")
+            link(src, dst, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(os, "link", side_effect=fail_second), self.assertRaises(OSError):
+            sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
+        self.assertTrue(first.samefile(second))
+        self.assertEqual(len(list(archived.iterdir())), 1)
+        sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
+        self.assertTrue((archived / first.name).samefile(archived / second.name))
+        self.assertEqual(len(list(archived.iterdir())), 2)
+
+    def test_backup_links_keep_archive_collisions_and_a_late_source_write(self) -> None:
+        s, roots, _lines = self.build()
+        first = Path(s.file_history, "sess-a/abc@v1")
+        second = first.parent / "other"
+        os.link(first, second)
+        archive = os.path.join(roots[0], ".finvault-sweep")
+        existing = Path(archive, "file-history/sess-a/abc@v1")
+        existing.parent.mkdir(parents=True)
+        existing.write_text("original")
+        real_copy = sw.shutil.copyfileobj
+
+        def write_during_copy(inp: BinaryIO, out: BinaryIO, length: int) -> None:
+            real_copy(inp, out, length)
+            if os.fstat(inp.fileno()).st_ino == first.stat().st_ino:
+                second.write_text("changed")
+
+        with (
+            mock.patch.object(sw.shutil, "copyfileobj", side_effect=write_during_copy),
+            self.assertRaises(ConcurrentChangeError),
+        ):
+            sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
+        self.assertTrue(first.samefile(second))
+        self.assertEqual(first.read_text(), "changed")
+        sw.apply_sweep(sw.plan_sweep(s, roots), s, archive, roots[0], roots)
+        self.assertEqual(existing.read_text(), "original")
+        changed = next(p for p in existing.parent.glob("abc@v1.*") if p.read_text() == "changed")
+        self.assertTrue(any(p.samefile(changed) for p in existing.parent.glob("other*")))
+
     def test_late_vaulted_line_goes_back_to_history_when_the_archive_is_full(self) -> None:
         s, roots, _lines = self.build()
         archive = os.path.join(roots[0], ".finvault-sweep")

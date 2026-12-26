@@ -110,6 +110,108 @@ class SweepCoverageTest(VaultTestBase):
         self.assertEqual(log.read_text(), "other")
         self.assertTrue(Path(scratch).exists())
 
+    def test_encoded_root_collision_leaves_the_other_projects_logs_and_scratch_alone(self) -> None:
+        other = self.path("work_a", "Docs")
+        self.assertEqual(re.sub("[^a-zA-Z0-9]", "-", other), self.encoded)
+        self.transcript(self.encoded, "other", other)
+        log = self.cache / self.encoded / "mcp-logs-server" / "log"
+        log.parent.mkdir(parents=True)
+        log.write_text("other")
+        scratch = Path(self.write(f"scratch/{self.encoded}/notes", "keep"))
+        plan = sw.plan_sweep(self.settings, self.cfg.vault_paths())
+        self.assertEqual(plan.session_ids, set())
+        self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
+        self.assertTrue(log.is_file())
+        self.assertEqual(log.read_text(), "other")
+        self.assertEqual(scratch.read_text(), "keep")
+        self.assertEqual(plan.mcp_logs, [])
+        self.assertEqual(plan.scratch, [])
+
+    def test_mixed_project_logs_block_lock_before_any_moves(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.transcript(self.encoded, "other", self.path("work_a", "Docs"))
+        self.vault_project(self.encoded)
+        log = self.cache / self.encoded / "mcp-logs-server" / "log"
+        log.parent.mkdir(parents=True)
+        log.write_text("mixed")
+        history = Path(self.write("claude/history.jsonl", line(self.docs, 1)))
+        pending = self.pending()
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        self.assertEqual(pending["mcp_log_folders"], 0)
+        self.assertIn(str(self.cache / self.encoded), str(pending["problems"]))
+        self.assertIn(str(self.cache / self.encoded), str(caught.exception.details["problems"]))
+        self.assertTrue(caught.exception.hint)
+        self.assertTrue(self.platform.mounts)
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(log.read_text(), "mixed")
+        self.assertEqual(history.read_bytes(), line(self.docs, 1))
+
+    def test_mixed_subfolder_blocks_log_moves_and_scratch_deletion(self) -> None:
+        name = self.encoded + "-sub"
+        self.transcript(name, "inside", self.docs + "/sub")
+        self.transcript(name, "outside", self.docs + "-sub")
+        logs = self.cache / name
+        logs.mkdir(parents=True)
+        scratch = Path(self.write(f"scratch/{name}/notes", "keep"))
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        problems = str(caught.exception.details["problems"])
+        self.assertIn(str(logs), problems)
+        self.assertIn(str(scratch.parent), problems)
+        self.assertTrue(logs.exists())
+        self.assertEqual(scratch.read_text(), "keep")
+
+    def test_vaulting_all_projects_does_not_resolve_conflicting_cwds_in_one_transcript(self) -> None:
+        transcript = self.transcript(self.encoded, "session", self.docs)
+        with transcript.open("a") as writer:
+            writer.write(json.dumps({"cwd": self.path("work_a", "Docs")}) + "\n")
+        self.vault_project(".")
+        logs = self.cache / self.encoded
+        logs.mkdir(parents=True)
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        self.assertIn(str(logs), str(caught.exception.details["problems"]))
+        self.assertTrue(logs.is_dir())
+
+    def test_cache_without_transcript_evidence_blocks_lock(self) -> None:
+        folders = [self.cache / self.encoded, self.cache / (self.encoded + "-sub")]
+        for folder in folders:
+            folder.mkdir(parents=True)
+        with self.assertRaises(FinvaultError) as caught:
+            vault.lock(self.cfg, self.deps)
+        for folder in folders:
+            self.assertIn(str(folder), str(caught.exception.details["problems"]))
+            self.assertTrue(folder.is_dir())
+        self.assertTrue(caught.exception.hint)
+        self.assertEqual(self.pending()["mcp_log_folders"], 0)
+
+    def test_configured_collision_uses_each_cwd_for_session_stores(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        scratch = Path(self.write("scratch/s/45/notes", "keep"))
+        self.transcript(self.encoded, "outside", self.path("work_a", "Docs"), str(scratch))
+        self.vault_project(self.encoded)
+        outside = [scratch, *self.record(42, "outside")]
+        inside = list(self.record(43, "inside"))
+        for store in ("file-history", "session-env"):
+            outside.append(Path(self.write(f"claude/{store}/outside/data", "keep")))
+            inside.append(Path(self.write(f"claude/{store}/inside/data", "move")))
+        self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
+        for path in outside:
+            self.assertTrue(path.is_file(), path)
+        for path in inside:
+            self.assertFalse(path.exists(), path)
+
+    def test_confirmed_project_scratch_still_requires_a_matching_glob(self) -> None:
+        self.transcript(self.encoded, "inside", self.docs)
+        self.vault_project(self.encoded)
+        scratch = Path(self.write(f"scratch/{self.encoded}/notes", "delete"))
+        no_globs = replace(self.settings, scratch_globs=())
+        self.assertEqual(sw.plan_sweep(no_globs, self.cfg.vault_paths()).scratch, [])
+        self.assertEqual(self.pending()["scratch_folders"], 1)
+        self.assertEqual(vault.lock(self.cfg, self.deps).exit_code, 0)
+        self.assertFalse(scratch.exists())
+
     def test_unreadable_candidate_blocks_lock_before_changes(self) -> None:
         transcript = self.transcript(self.encoded + "-sub", "inside", self.docs + "/sub")
         transcript.chmod(0)

@@ -144,6 +144,10 @@ closing others. It exits `1` if any check fails, except when busy images are the
   paths in [pending-sweep.json](docs/state.md) so it can check them even with the archive closed.
   If a project alias disappeared during lock, restore it so the sweep can verify the project again.
   Unlock, then lock to sweep the traces. If the archive folder still needs migration, follow the hint first.
+- With the sweep enabled, if an image is mounted away from its configured folder, `lock` closes it
+  and reports the configured path under `traces_outside.unverified` with exit `1`.
+  A closed retry also reports `unverified` if a previous lock stopped before it could finish checking
+  the shared files. Fix the reported problem, then run `finvault unlock` followed by `finvault lock`.
 
 ## Moving a folder into the vault
 

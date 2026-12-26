@@ -72,11 +72,17 @@ lists of names or paths, never prompts, paste contents or backup contents.
   A sweep verifies current project membership before moving any lines. `unreadable`
   records failed checks. `unverified` records a skipped sweep or a check that
   needs the images unlocked.
-- `lock` replaces the file atomically. A closed retry checks the shared files
-  against the saved names and keeps the list, even if a trace disappears.
-  `--skip-sweep` preserves pending entries and marks a skipped sweep when
-  closing open folders. Only a successful lock that swept while unlocked and
-  passed the checks after closing removes the file.
+- With sweeping configured, `lock` atomically records `unverified` before it
+  starts closing configured images. It keeps all earlier entries and adds
+  the sweep archive folder's path. If images are mounted elsewhere, it
+  records their configured paths instead and closes them without sweeping.
+  If the write fails, lock leaves the images open.
+- An interrupted check or `--skip-sweep` leaves verification pending. A closed
+  retry reports `unverified` until an unlocked sweep can check the shared files.
+  When the check finishes, lock replaces the temporary entry with any traces
+  it found. A failed lock preserves all earlier entries. A closed retry checks
+  the saved names and keeps the list even if a trace disappears. Only a successful
+  lock that swept while unlocked clears earlier entries.
 - A missing file means there is no saved list. An unreadable file, malformed
   list or unknown schema stops lock. Check the file or update finvault, then
   unlock and lock again.

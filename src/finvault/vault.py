@@ -1144,7 +1144,7 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     check_state(cfg)
     initial_backups = sw.backup_names(cfg.sweep) if cfg.sweep and not skip_sweep else None
     att = _lock_images(cfg, deps.platform.attached_images())
-    open_folders = {f.name: f for f in cfg.folders if is_unlocked_at_path(f, att.get(f.name))}
+    attached_folders = {f.name: f for f in cfg.folders if f.name in att}
 
     killed: list[str] = []
     procs = _open_in_vault(deps, att)
@@ -1174,22 +1174,31 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     sweep_report: dict[str, object] | None = None
     last_plan: sw.SweepPlan | None = None
     pending = _load_pending(cfg)
-    if cfg.sweep is not None and open_folders:
-        if skip_sweep:
-            pending.setdefault("unverified", set()).add(cfg.folder(cfg.sweep.archive_folder).path)
-            _save_pending(cfg, pending)
-            deps.warn("sweep skipped. Run finvault unlock, then lock to sweep and verify the shared files")
-        else:
+    if cfg.sweep is not None and attached_folders:
+        misplaced = {f.path for f in attached_folders.values() if not is_unlocked_at_path(f, att[f.name])}
+        if not skip_sweep and not misplaced:
             _require_archive_unlocked(cfg, att, locking=True)
             sweep_report, last_plan = _run_sweep(cfg, deps, command="lock")
+
+        # Detach hides the archive and transcripts. Record the need for an
+        # unlocked pass before the first detach, even if a later check raises.
+        required = misplaced or {cfg.folder(cfg.sweep.archive_folder).path}
+        guarded = {**pending, "unverified": pending.get("unverified", set()) | required}
+        _save_pending(cfg, guarded)
+        if last_plan is None:
+            pending = guarded
+            if skip_sweep:
+                deps.warn("sweep skipped. Run finvault unlock, then lock to sweep and verify the shared files")
+            else:
+                deps.warn("sweep skipped because an image was mounted away from its configured folder")
     elif pending and cfg.sweep is None and not skip_sweep:
         raise FinvaultError("a sweep is still pending", "restore the [sweep] settings, then unlock and lock again")
 
     locked: list[str] = []
     failed: list[dict[str, object]] = []
     for name, image in att.items():
-        if last_plan is not None and cfg.sweep is not None and name in open_folders:
-            sw.collect_project_sessions(cfg.sweep, (open_folders[name].path,), last_plan)
+        if last_plan is not None and cfg.sweep is not None and name in attached_folders:
+            sw.collect_project_sessions(cfg.sweep, (attached_folders[name].path,), last_plan)
             if not last_plan.is_complete():
                 failed.append({"name": name, "reason": "; ".join(last_plan.problems) + ". Unlock and lock again"})
                 continue
@@ -1229,7 +1238,10 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
             deps.warn("restore the missing project aliases listed in pending-sweep.json, then unlock and lock again")
         if left and last_plan is None:
             data["traces_outside"] = left
-            deps.warn(f"vault traces are outside the vault ({', '.join(sorted(left))}); {_sweep_hint(cfg)}")
+            if left.keys() == {"unverified"}:
+                deps.warn(f"couldn't verify the shared files — {_sweep_hint(cfg)}")
+            else:
+                deps.warn(f"vault traces are outside the vault ({', '.join(sorted(left))}); {_sweep_hint(cfg)}")
         elif left:
             data["written_while_locking"] = left
             if "history_lines" in left:
@@ -1240,13 +1252,16 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
             )
     # Every remaining attachment is already in failed. A closed folder with
     # the wrong mode is an independent failure, even if another image is busy.
+    code = EXIT_OK
     if left or unprotected or leftovers or any(name not in att_after for name in not_locked):
-        return Outcome(data, EXIT_FAILURE)
-    if failed:
-        return Outcome(data, EXIT_BUSY if all(item.get("busy") for item in failed) else EXIT_FAILURE)
-    if last_plan is not None and pending:
-        _save_pending(cfg, {})
-    return Outcome(data)
+        code = EXIT_FAILURE
+    elif failed:
+        code = EXIT_BUSY if all(item.get("busy") for item in failed) else EXIT_FAILURE
+    if last_plan is not None and not left:
+        # Verification finished. Keep any earlier pending list if another
+        # check failed. When traces remain, _check_traces saved their names.
+        _save_pending(cfg, {} if code == EXIT_OK else pending)
+    return Outcome(data, code)
 
 
 # ----------------------------------------------------------------- status

@@ -12,6 +12,7 @@ Findings 1, 2, 3, 6, 7, 26 and 29 from the Codex review of 0.1.15. Each has a re
 - Pastes, backups and unreadable paths found after closing were forgotten by the next `lock`, which then reported clean. They are now saved in `pending-sweep.json` (names and paths only, mode 600) until an unlocked sweep clears them; after `--skip-sweep` the next lock asks for an unlock first. See docs/state.md.
 - A session that started while the images were closing could leave edit backups outside. `lock` now compares the backups before and after, reports new ones under `written_while_locking`, and leaves any whose owner it can't tell in place.
 - A detach that stayed busy after every retry exited 1. Busy-only failures now exit 3 and the text leads with the images still open; any other failure still exits 1.
+- A `lock` that stopped partway through its checks after closing, or that closed a configured image attached at another path without sweeping, let the next closed `lock` report clean. `lock` now saves an `unverified` requirement before the first detach, and only an unlocked sweep that finishes its checks clears it.
 
 ## 0.1.22 — 2026-12-25
 

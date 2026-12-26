@@ -160,6 +160,10 @@ class RenderTest(unittest.TestCase):
             out = text({"ok": False, "command": "lock", field: {"problems": [issue]}})
             self.assertIn(f"  - {issue}", out.splitlines())
 
+    def test_lock_distinguishes_incomplete_verification_from_known_traces(self) -> None:
+        out = text({"command": "lock", "ok": False, "traces_outside": {"unverified": [f"{HOME}/Docs"]}})
+        self.assertEqual(out.splitlines(), ["Sweep verification incomplete:", "  needs an unlocked sweep: ~/Docs"])
+
     def test_lock_when_already_locked(self) -> None:
         out = text({"ok": True, "command": "lock", "locked": [], "already_locked": ["docs"], "sweep": None})
         self.assertEqual(out, "Already locked: docs\n")

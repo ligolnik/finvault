@@ -18,6 +18,10 @@ COUNT_NAMES = (
     ("paste_files", "paste file"),
     ("file_history_folders", "file-history folder"),
     ("file_history_files", "backup file"),
+    ("mcp_log_folders", "MCP log folder"),
+    ("session_env_folders", "session-env folder"),
+    ("session_records", "session record"),
+    ("session_data_files", "session data file"),
 )
 
 
@@ -112,6 +116,9 @@ TRACE_NAMES = {
     "history_lines": "history lines",
     "paste_files": "paste files",
     "file_history_folders": "file-history folders",
+    "mcp_log_folders": "MCP log folders",
+    "session_env_folders": "session-env folders",
+    "session_records": "session records",
     "scratch_folders": "scratch folders",
     "leftover_temps": "leftover temp files",
     "unreadable": "couldn't check",

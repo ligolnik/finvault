@@ -51,13 +51,16 @@ same folder is refused.
 `lock` records outstanding traces here because the history archive and project
 transcripts that identify them become unreadable when the images close. The
 file is outside the encrypted images. It contains only a schema version and
-lists of names or paths, never prompts, paste contents or backup contents.
+lists of names or paths, never prompts, session titles, keys or file contents.
 
 ```json
 {
   "schema_version": 1,
   "paste_files": ["abc"],
   "file_history_folders": ["session-a"],
+  "mcp_log_folders": ["-elsewhere-docs"],
+  "session_env_folders": ["session-a"],
+  "session_records": ["42.json"],
   "history": ["/elsewhere/history.jsonl"],
   "scratch_folders": ["/elsewhere/scratch/docs"],
   "leftover_temps": ["/elsewhere/.history.jsonl.abc.tmp"]
@@ -65,11 +68,13 @@ lists of names or paths, never prompts, paste contents or backup contents.
 ```
 
 - Each list is optional. `paste_files` holds hashes without the `.txt` suffix.
-  `file_history_folders` holds session IDs, including new backups whose project
-  could not be established. The other lists hold absolute paths. `projects`
-  remembers aliases needed to recognize outstanding history lines after a
-  mount or symlink disappeared. Only the verification check uses saved aliases.
-  A sweep verifies current project membership before moving any lines. `unreadable`
+  `file_history_folders` and `session_env_folders` hold session IDs. `session_records`
+  holds process record filenames and `mcp_log_folders` holds project folder names.
+  New backups, environments and records whose session could not be identified
+  during detach stay on the list for verification. The other lists hold absolute paths.
+  `projects` remembers aliases needed to recognize outstanding history lines or
+  transcripts after a mount or symlink disappeared. Only verification uses saved
+  identifiers. A sweep verifies current ownership before moving files. `unreadable`
   records failed checks. `unverified` records a skipped sweep or a check that
   needs the images unlocked.
 - With sweeping configured, `lock` atomically records `unverified` before it
@@ -158,16 +163,27 @@ files. `verify` leaves this folder out of both the checksum list and the folder 
   that could not go back into the shared history because its disk was full. `restore-history` merges them back.
 - `paste-cache/<hash>.txt`: paste files only vaulted lines referenced.
 - `file-history/<sessionId>/`: edit backups for the vault's sessions.
+- `session-data/mcp-logs/<encoded project>/` contains the project's cache folder, including its
+  `mcp-logs-<server>/` subfolders.
+- `session-data/session-env/<sessionId>/` contains a vault session's environment folder, even if empty.
+- `session-data/sessions/<pid>.json` contains a vault session's record after its process exits.
+  Matching `<pid>.<hex>.key` files go beside it. Keys move first so an interrupted sweep can still
+  identify the session from the shared record.
 
-If an edit backup already exists with different content, the new one goes
+`restore-history` leaves backups and `session-data` in the archive. Scratch folders are deleted
+without an archive copy. Before each project image closes, lock checks its transcripts again
+for new sessions and numbered scratch paths. Only outstanding names and paths go into
+`pending-sweep.json`.
+
+If an edit backup or a file under `session-data` already exists with different content, the new one goes
 beside it as `<name>.1`, `<name>.2` and so on. A paste gets its `<hash>.txt`
 name only after the source has been checked. A different paste at that name
 stops the sweep so both copies can be compared.
 
 ## Interrupted moves in shared folders
 
-During a move, `sweep.py` renames the source within its paste cache or session
-backup folder to `.finvault-move-<random>.<original name>.recover`. Very long
+During a move, `sweep.py` renames the source in place in its paste cache, backup folder,
+MCP log folder, session environment or session records directory to `.finvault-move-<random>.<original name>.recover`. Very long
 names omit the original name. The next sweep lists leftovers under `problems`
 and leaves them in place. Compare the recovery file with the archive and any
 new file at the original path. Restore missing data without overwriting a new

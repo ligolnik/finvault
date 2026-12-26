@@ -47,9 +47,19 @@ class ParseConfigTest(unittest.TestCase):
         self.assertEqual(cfg.sweep.file_history, f"{HOME}/.claude/file-history")
         self.assertEqual(cfg.sweep.paste_cache, f"{HOME}/.claude/paste-cache")
         self.assertEqual(cfg.sweep.projects_dir, f"{HOME}/.claude/projects")
+        self.assertEqual(cfg.sweep.session_env, f"{HOME}/.claude/session-env")
+        self.assertEqual(cfg.sweep.sessions_dir, f"{HOME}/.claude/sessions")
+        self.assertEqual(cfg.sweep.caches_dir, f"{HOME}/Library/Caches/claude-cli-nodejs")
         self.assertEqual(cfg.sweep.scratch_root, "/private/tmp/claude-501")
         self.assertEqual(cfg.sweep.archive_folder, "docs")
         self.assertEqual(cfg.sweep_archive_dir(), f"{HOME}/Example/Docs/.finvault-sweep")
+
+    def test_sweep_can_override_cache_independently_of_claude_dir(self) -> None:
+        cfg = parse(base(sweep={"caches_dir": "~/cache", "claude_dir": "~/shared"}))
+        assert cfg.sweep is not None
+        self.assertEqual(cfg.sweep.caches_dir, f"{HOME}/cache")
+        self.assertEqual(cfg.sweep.session_env, f"{HOME}/shared/session-env")
+        self.assertEqual(cfg.sweep.sessions_dir, f"{HOME}/shared/sessions")
 
     def test_sweep_can_be_disabled(self) -> None:
         self.assertIsNone(parse(base(sweep={"enabled": False})).sweep)

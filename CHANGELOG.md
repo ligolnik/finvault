@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.25 — 2026-12-25
+
+### Fixed
+
+Findings 1, 2 and 18 from the Claude review of 0.1.15. Each has a regression test that fails on the old code.
+
+- Sessions started in a vault subfolder or a worktree were missed, so their edit backups stayed outside. The sweep now also finds sessions by the working folder their transcript records. A transcript folder for such a session that isn't inside a vault is reported, and `lock` exits 1 after closing.
+- Scratch folders in the numbered `s/<id>` layout were never cleaned. Those a vault transcript names are now counted and deleted; other numbered folders are left alone.
+- MCP server logs, per-session environment folders and session process records were left outside. Matching ones are now archived under their keys; a record whose process is still running is warned about and left in place.
 ## 0.1.24 — 2026-12-25
 
 ### Fixed

@@ -20,15 +20,17 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
+from typing import Literal
 
 from finvault.config import SweepSettings
 from finvault.errors import ConcurrentChangeError, FinvaultError
-from finvault.jsonutil import as_dict
+from finvault.jsonutil import as_dict, as_list
 from finvault.pathutil import (
     SweepRoot,
     append_fsync,
     ensure_dir_inside,
     fsync_dir,
+    path_variants,
     trim_partial_line,
     under_sweep_roots,
     write_temp_beside,
@@ -42,6 +44,9 @@ ARCHIVE_PASTE_CACHE = "paste-cache"
 # Late lines for other projects that could not go back into the shared history
 # (a full main disk). restore-history merges them back.
 ARCHIVE_OVERFLOW = "history-overflow.jsonl"
+ARCHIVE_SESSIONS = "session-data"
+SESSION_KEY = re.compile(r"([1-9][0-9]*)\.[0-9a-fA-F]+\.key")
+ProcessTable = Callable[[], dict[int, int]]
 MOVE_PREFIX = ".finvault-move-"
 DIR_MODE = 0o700
 FILE_MODE = 0o600
@@ -111,7 +116,7 @@ def session_ids_from_names(names: list[str]) -> set[str]:
     for name in names:
         if name.endswith(".jsonl"):
             sid = name[: -len(".jsonl")]
-            if SESSION_RE.match(sid):
+            if SESSION_RE.fullmatch(sid):
                 ids.add(sid)
     return ids
 
@@ -168,6 +173,7 @@ def merge_history(current: list[bytes], archived: list[bytes]) -> list[bytes]:
 # ------------------------------------------------------------ file system layer
 
 FileStamp = tuple[int, int, int]
+ProjectOwner = Literal["vault", "other", "unknown"]
 
 
 def file_stamp(path: str) -> FileStamp | None:
@@ -192,6 +198,13 @@ def _list(path: str) -> list[str] | None:
 class SweepPaths:
     roots: tuple[SweepRoot, ...]
     projects: set[str]
+    encoded_roots: set[str] = field(default_factory=set[str])
+    project_owners: dict[str, set[ProjectOwner]] = field(default_factory=dict[str, set[ProjectOwner]])
+    other_sessions: set[str] = field(default_factory=set[str])
+    scratch_ids: set[str] = field(default_factory=set[str])
+    outside_projects: dict[str, str] = field(default_factory=dict[str, str])
+    outside_cwds: set[str] = field(default_factory=set[str])
+    live_records: set[str] = field(default_factory=set[str])
 
     @classmethod
     def capture(cls, paths: tuple[str, ...], projects: set[str] | None = None) -> SweepPaths:
@@ -206,6 +219,13 @@ class SweepPaths:
             self.projects.add(project)
             return True
         return False
+
+    def encoded_candidate(self, name: str) -> bool:
+        # A migration's .plain copy can share the prefix, but never the encoding.
+        if not re.fullmatch("[a-zA-Z0-9-]+", name):
+            return False
+        folded = name.casefold()
+        return folded in self.encoded_roots or any(folded.startswith(root + "-") for root in self.encoded_roots)
 
 
 def is_vaulted_line(line: bytes, roots: tuple[str, ...] | Callable[[str], bool]) -> bool:
@@ -275,6 +295,13 @@ def split_history(lines: list[bytes], roots: tuple[str, ...] | SweepPaths) -> tu
 
 
 @dataclass
+class SessionRecord:
+    pid: int
+    identity: tuple[int, ...]
+    keys: dict[str, tuple[int, ...]]
+
+
+@dataclass
 class SweepPlan:
     history_path: str
     history_stamp: FileStamp | None
@@ -283,6 +310,10 @@ class SweepPlan:
     vaulted: list[bytes] = field(default_factory=list[bytes])
     pastes: list[str] = field(default_factory=list[str])
     file_history: list[str] = field(default_factory=list[str])
+    mcp_logs: list[str] = field(default_factory=list[str])
+    session_env: list[str] = field(default_factory=list[str])
+    session_records: dict[str, SessionRecord] = field(default_factory=dict[str, SessionRecord])
+    process_table: ProcessTable | None = None
     scratch: list[str] = field(default_factory=list[str])
     unreadable_projects: list[str] = field(default_factory=list[str])
     problems: list[str] = field(default_factory=list[str])
@@ -296,13 +327,24 @@ class SweepPlan:
             "history_lines": len(self.vaulted),
             "paste_files": len(self.pastes),
             "file_history_folders": len(self.file_history),
+            "mcp_log_folders": len(self.mcp_logs),
+            "session_env_folders": len(self.session_env),
+            "session_records": len(self.session_records),
             "scratch_folders": len(self.scratch),
             "unreadable_project_folders": len(self.unreadable_projects),
             "problems": list(self.problems),
         }
 
     def is_empty(self) -> bool:
-        return not (self.vaulted or self.pastes or self.file_history or self.scratch)
+        return not (
+            self.vaulted
+            or self.pastes
+            or self.file_history
+            or self.mcp_logs
+            or self.session_env
+            or self.session_records
+            or self.scratch
+        )
 
     def is_complete(self) -> bool:
         """False when part of what the sweep must check could not be checked."""
@@ -315,12 +357,16 @@ class SweepProgress:
 
     counts: Counter[str] = field(default_factory=Counter[str])
     backup_files: int = 0  # A session can be partly moved before its folder is removed.
+    session_files: int = 0  # Files moved before a session folder or record was complete.
 
     def report(self) -> dict[str, object]:
         return {
             "history_lines": 0,
             "paste_files": 0,
             "file_history_folders": 0,
+            "mcp_log_folders": 0,
+            "session_env_folders": 0,
+            "session_records": 0,
             "scratch_folders": 0,
             "unreadable_project_folders": 0,
             "problems": [],
@@ -328,14 +374,20 @@ class SweepProgress:
         }
 
 
-def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_dir: str | None = None) -> SweepPlan:
+def plan_sweep(
+    settings: SweepSettings,
+    vault_paths: tuple[str, ...],
+    archive_dir: str | None = None,
+    *,
+    process_table: ProcessTable | None = None,
+) -> SweepPlan:
     """Read the shared files and decide what a sweep would move. Changes nothing.
 
     ``archive_dir`` is the vault's sweep archive; its history lines name pastes
     that earlier, interrupted sweeps did not finish moving.
     """
     paths = SweepPaths.capture(vault_paths)
-    plan = SweepPlan(history_path=settings.history, history_stamp=None, paths=paths)
+    plan = SweepPlan(history_path=settings.history, history_stamp=None, paths=paths, process_table=process_table)
     unreadable: list[str] = []
     try:
         plan.history_stamp = file_stamp(settings.history)
@@ -394,16 +446,11 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
                 plan.problems.extend(_hard_link_problems(paste))
 
     try:
-        projects = SweepRoot.capture(settings.projects_dir)
-        for root, identity in zip(vault_paths, paths.roots, strict=True):
-            if under_sweep_roots(settings.projects_dir, (identity,)):
-                plan.project_folders[root] = settings.projects_dir
-            elif under_sweep_roots(root, (projects,)):
-                plan.project_folders[root] = root
+        _discover_sessions(settings, vault_paths, plan)
     except FinvaultError as exc:
         # A failed identity lookup must not hide earlier failures to read shared files.
         plan.problems.append(str(exc))
-    collect_project_sessions(settings, vault_paths, plan)
+    plan.warnings.extend(paths.outside_projects.values())
     fh_names = _list(settings.file_history)
     if fh_names is None:
         plan.problems.append(f"can't read {settings.file_history}")
@@ -421,54 +468,362 @@ def plan_sweep(settings: SweepSettings, vault_paths: tuple[str, ...], archive_di
                 for f in files:
                     plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
 
+    _session_stores(settings, plan)
     try:
-        plan.scratch = _scratch_folders(settings, plan.warnings)
+        plan.scratch = _scratch_folders(settings, plan)
     except FinvaultError as exc:
         plan.problems.append(str(exc))
     return plan
 
 
+def _encoded_project(path: str) -> str:
+    return re.sub("[^a-zA-Z0-9]", "-", path)
+
+
+def _discover_sessions(
+    settings: SweepSettings, vault_paths: tuple[str, ...], plan: SweepPlan, *, closed: bool = False
+) -> None:
+    """Inspect configured projects and possible subprojects. An encoded prefix alone is never proof."""
+    paths = plan.paths
+    projects = settings.projects_dir
+    current = paths.roots[: len(vault_paths)]
+    roots = {_encoded_project(p) for p in vault_paths} | {_encoded_project(root.real) for root in paths.roots}
+    paths.encoded_roots = {root.casefold() for root in roots}
+    whole = under_sweep_roots(projects, current)
+    if closed and whole:
+        return
+    # Remember the mapping while all the images are still open. An earlier
+    # detach can hide an alias used to locate another image's transcripts.
+    project_root = SweepRoot.capture(projects)
+    for root, identity in zip(vault_paths, current, strict=True):
+        if whole and under_sweep_roots(projects, (identity,)):
+            plan.project_folders[root] = projects
+        elif not whole and under_sweep_roots(root, (project_root,)):
+            paths.project_owners.setdefault(os.path.basename(root), set())
+            plan.project_folders[root] = root
+    if not closed:
+        collect_project_sessions(settings, vault_paths, plan)
+    if not whole:
+        _scan_projects(settings, vault_paths, plan, whole=False)
+
+
+def _scratch_pattern(settings: SweepSettings) -> re.Pattern[str]:
+    # Also accept the resolved spelling of a scratch path, e.g. /private/tmp vs /tmp.
+    prefixes = "|".join(re.escape(p) for p in path_variants(settings.scratch_root))
+    return re.compile(rf"""(?<![\w./-])(?:{prefixes})/s/([0-9]+)(?=/|$|[\s"'\x60,;)\]])""")
+
+
 def collect_project_sessions(settings: SweepSettings, vault_paths: tuple[str, ...], plan: SweepPlan) -> None:
-    """Accumulate sessions while the project folders are still mounted."""
-    # Use the membership established by identity while all roots were open.
-    # Some earlier images may already be closed during a pre-detach refresh.
+    """Refresh session IDs, project ownership and scratch references before each project detach."""
     for root in vault_paths:
         project = plan.project_folders.get(root)
         if project is None:
             continue
         if project == settings.projects_dir:
-            plan.session_ids |= _all_project_sessions(project, plan)
+            _scan_projects(settings, vault_paths, plan, whole=True)
             continue
         names = _list(project)
         if names is None:
-            plan.unreadable_projects.append(root)
-            plan.problems.append(f"can't read {root}, so its sessions' file-history can't be found")
-            continue
-        plan.session_ids |= session_ids_from_names(names)
+            _unreadable_project(plan, project)
+        else:
+            _inspect_project(project, names, vault_paths, plan, _scratch_pattern(settings), configured=True)
 
 
-def _all_project_sessions(projects_dir: str, plan: SweepPlan) -> set[str]:
-    """Session ids of every project folder in ``projects_dir``; unreadable ones become problems."""
-    ids: set[str] = set()
-    names = _list(projects_dir)
+def _scan_projects(settings: SweepSettings, vault_paths: tuple[str, ...], plan: SweepPlan, *, whole: bool) -> None:
+    paths = plan.paths
+    projects = settings.projects_dir
+    names = _list(projects)
     if names is None:
-        plan.unreadable_projects.append(projects_dir)
-        plan.problems.append(f"can't read {projects_dir}, so its sessions' file-history can't be found")
-        return ids
-    ids |= session_ids_from_names(names)
+        _unreadable_project(plan, projects)
+        return
+    scratch = _scratch_pattern(settings)
+    if whole:
+        _inspect_project(projects, names, vault_paths, plan, scratch, configured=True)
     for name in names:
-        entry = os.path.join(projects_dir, name)
-        mode = os.lstat(entry).st_mode
-        if stat.S_ISLNK(mode):
-            plan.problems.append(f"{entry} is a symlink; finvault won't follow it to find sessions")
-        elif stat.S_ISDIR(mode):
-            inner = _list(entry)
-            if inner is None:
-                plan.unreadable_projects.append(entry)
-                plan.problems.append(f"can't read {entry}, so its sessions' file-history can't be found")
+        folder = os.path.join(projects, name)
+        if not whole and not paths.encoded_candidate(name):
+            continue
+        try:
+            mode = os.lstat(folder).st_mode
+            if stat.S_ISLNK(mode):
+                plan.problems.append(f"{folder} is a symlink. Replace it with a real project folder, then lock again")
+                continue
+            if not stat.S_ISDIR(mode):
+                continue
+            if not whole and under_sweep_roots(folder, paths.roots[: len(vault_paths)]):
+                continue
+            contents = _list(folder)
+            if contents is None:
+                _unreadable_project(plan, folder)
             else:
-                ids |= session_ids_from_names(inner)
-    return ids
+                _inspect_project(folder, contents, vault_paths, plan, scratch, configured=whole)
+        except OSError:
+            _unreadable_project(plan, folder)
+
+
+def _unreadable_project(plan: SweepPlan, folder: str) -> None:
+    plan.unreadable_projects.append(folder)
+    plan.problems.append(f"can't read {folder} to find its sessions. Unlock it or fix its permissions, then lock again")
+
+
+def _inspect_project(
+    folder: str,
+    names: list[str],
+    vault_paths: tuple[str, ...],
+    plan: SweepPlan,
+    scratch: re.Pattern[str],
+    *,
+    configured: bool,
+) -> None:
+    name = os.path.basename(folder)
+    owners = plan.paths.project_owners.setdefault(name, set())
+    # A configured transcript folder can also contain a colliding project's
+    # sessions. Preserve explicit, nonstandard project names without a cwd.
+    require_vault_cwd = not configured or plan.paths.encoded_candidate(name)
+    for sid in sorted(session_ids_from_names(names)):
+        transcript = os.path.join(folder, f"{sid}.jsonl")
+        try:
+            cwds, scratch_ids = _transcript(transcript, scratch)
+        except (OSError, ValueError):
+            owners.add("unknown")
+            plan.problems.append(
+                f"can't read {transcript}. Check its JSON lines, permissions and symlinks, then lock again"
+            )
+            continue
+        # Check every cwd. One matching session cannot authorize moving a
+        # directory that two different projects share.
+        matching = [p for p in sorted(cwds) if plan.paths.matches(p)]
+        if matching:
+            owners.add("vault")
+        if len(matching) < len(cwds):
+            owners.add("other")
+        if not cwds:
+            owners.add("unknown")
+        if require_vault_cwd and not matching:
+            if not cwds:
+                plan.problems.append(
+                    f"can't identify the project in {transcript}. Check its cwd entries, then lock again"
+                )
+            else:
+                plan.paths.other_sessions.add(sid)
+            continue
+        if not configured:
+            plan.paths.outside_cwds.update(matching)
+            cwd = matching[0]
+            owner = next(
+                (
+                    path
+                    for path, root in zip(vault_paths, plan.paths.roots, strict=False)
+                    if under_sweep_roots(cwd, (root,))
+                ),
+                cwd,
+            )
+            plan.paths.outside_projects[folder] = (
+                f"{folder} holds sessions for {owner} but isn't in the vault; "
+                "add it to the config, then init and migrate it"
+            )
+        plan.session_ids.add(sid)
+        plan.paths.scratch_ids.update(scratch_ids)
+
+
+def _transcript(path: str, scratch: re.Pattern[str]) -> tuple[set[str], set[str]]:
+    """Stream a transcript once. A cwd can appear after a reference to scratch."""
+    cwds: set[str] = set()
+    ids: set[str] = set()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError("expected a regular transcript")
+        for line in fh:
+            if not line.strip():
+                continue
+            obj = parse_line(line)
+            if obj is None:
+                raise ValueError("damaged transcript")
+            cwd = obj.get("cwd")
+            if isinstance(cwd, str) and os.path.isabs(cwd):
+                cwds.add(cwd)
+            # Look in decoded strings, including nested messages with escaped
+            # newlines or slashes. Only the top-level cwd proves membership.
+            values: list[object] = list(obj.values())
+            while values:
+                value = values.pop()
+                if isinstance(value, str):
+                    ids.update(scratch.findall(value))
+                elif mapping := as_dict(value):
+                    values.extend(mapping.values())
+                elif items := as_list(value):
+                    values.extend(items)
+    return cwds, ids
+
+
+def _store_entries(folder: str, plan: SweepPlan) -> list[str]:
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            plan.problems.append(
+                f"{folder} is a symlink or not a folder. Replace it with a real folder, then lock again"
+            )
+            return []
+        return sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        plan.problems.append(f"can't read {folder}. Fix its permissions, then lock again")
+        return []
+
+
+def _owns_project_folder(path: str, plan: SweepPlan) -> bool:
+    """Only a folder whose transcripts all identify this vault can move as a unit."""
+    owners = plan.paths.project_owners.get(os.path.basename(path))
+    if owners == {"vault"}:
+        return True
+    if owners != {"other"}:
+        plan.problems.append(
+            f"ambiguous project ownership for {path}. Check the transcripts' cwd entries or "
+            "separate the files by project and move them to their correct locations, then lock again"
+        )
+    return False
+
+
+def _matching_folders(folder: str, wanted: Callable[[str], bool], plan: SweepPlan) -> list[str]:
+    matches: list[str] = []
+    for name in _store_entries(folder, plan):
+        if not wanted(name):
+            continue
+        entry = os.path.join(folder, name)
+        try:
+            if not stat.S_ISDIR(os.lstat(entry).st_mode):
+                plan.problems.append(
+                    f"{entry} is a symlink or not a folder. Replace it with a real folder, then lock again"
+                )
+                continue
+            for dirpath, dirs, files in os.walk(entry, onerror=_raise_walk_error):
+                for child in dirs + files:
+                    path = os.path.join(dirpath, child)
+                    if _is_recovery(child):
+                        plan.problems.append(_recovery_problem(path))
+                    elif stat.S_ISLNK(os.lstat(path).st_mode):
+                        plan.problems.append(f"{path} is a symlink. Replace it with a real file or folder and retry")
+                for f in files:
+                    plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
+            matches.append(name)
+        except OSError:
+            plan.problems.append(f"can't read {entry}. Fix its permissions, then lock again")
+    return matches
+
+
+@dataclass
+class SessionCheck:
+    """Names seen before lock and possible new sessions. Used only for verification, never moves."""
+
+    backups: set[str]
+    environments: set[str]
+    records: set[str]
+    pending_logs: set[str] = field(default_factory=set[str])
+    new_environments: set[str] = field(default_factory=set[str])
+    new_records: dict[str, str] = field(default_factory=dict[str, str])
+    damaged_history: bool = False
+    incomplete: bool = False
+
+    @classmethod
+    def capture(cls, settings: SweepSettings) -> SessionCheck:
+        # When unreadable, no name is known to predate the lock.
+        def names(path: str) -> set[str]:
+            try:
+                return set(os.listdir(path)) if stat.S_ISDIR(os.lstat(path).st_mode) else set()
+            except OSError:
+                return set()
+
+        return cls(names(settings.file_history), names(settings.session_env), names(settings.sessions_dir))
+
+
+def _session_stores(
+    settings: SweepSettings,
+    plan: SweepPlan,
+    *,
+    closed_roots: tuple[SweepRoot, ...] = (),
+    check: SessionCheck | None = None,
+) -> None:
+    def accessible(folder: str) -> bool:
+        try:
+            return not under_sweep_roots(folder, closed_roots)
+        except FinvaultError as exc:
+            plan.problems.append(str(exc))
+            return False
+
+    def vault_cache(name: str) -> bool:
+        if check is not None and name in check.pending_logs:
+            return True  # Report a known trace even when its transcript is now locked.
+        if name not in plan.paths.project_owners and not plan.paths.encoded_candidate(name):
+            return False
+        return _owns_project_folder(os.path.join(settings.caches_dir, name), plan)
+
+    def vault_environment(name: str) -> bool:
+        if name in plan.session_ids:
+            return True
+        if check is not None and name not in check.environments and SESSION_RE.fullmatch(name):
+            check.new_environments.add(name)
+        return False
+
+    if accessible(settings.caches_dir):
+        plan.mcp_logs = _matching_folders(settings.caches_dir, vault_cache, plan)
+    if accessible(settings.session_env):
+        plan.session_env = _matching_folders(settings.session_env, vault_environment, plan)
+    if not accessible(settings.sessions_dir):
+        return
+    names = _store_entries(settings.sessions_dir, plan)
+    # A claimed JSON record can itself be the only remaining link to its keys.
+    plan.problems.extend(_recovery_problem(os.path.join(settings.sessions_dir, n)) for n in names if _is_recovery(n))
+    if not plan.session_ids and check is None:
+        return
+    keys: dict[str, list[str]] = {}
+    for name in names:
+        if match := SESSION_KEY.fullmatch(name):
+            keys.setdefault(match[1], []).append(name)
+    running: dict[int, int] | None = None
+    for name in names:
+        match = re.fullmatch(r"([1-9][0-9]*)\.json", name)
+        if not match or (not plan.session_ids and check is not None and name in check.records):
+            continue
+        path = os.path.join(settings.sessions_dir, name)
+        pid = int(match[1])
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+                before = os.fstat(fh.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise OSError("expected a regular session record")
+                obj = parse_line(fh.read())
+            sid = obj.get("sessionId") if obj else None
+            if not obj or not isinstance(sid, str) or not sid:
+                plan.problems.append(f"can't identify {path}. Check its pid and sessionId, then lock again")
+                continue
+            if sid not in plan.session_ids:
+                if check is not None and name not in check.records:
+                    check.new_records[name] = sid
+                continue
+            if obj.get("pid", pid) != pid:
+                plan.problems.append(f"the pid in {path} disagrees with its name. Check the record, then lock again")
+                continue
+            if running is None:
+                if plan.process_table is None:
+                    plan.problems.append("can't check running sessions. Run finvault status and retry the sweep")
+                    return
+                running = plan.process_table()
+            if pid in running:
+                plan.paths.live_records.add(name)
+                plan.warnings.append(f"leaving {path} in place while pid {pid} is running. Quit it, then sweep again")
+                continue
+            plan.problems.extend(_hard_link_problems(path))
+            companions: dict[str, tuple[int, ...]] = {}
+            for key in keys.get(match[1], []):
+                key_path = os.path.join(settings.sessions_dir, key)
+                key_stat = os.lstat(key_path)
+                if not stat.S_ISREG(key_stat.st_mode):
+                    plan.problems.append(f"{key_path} is not a regular file. Check it, then lock again")
+                companions[key] = _identity(key_stat)
+                plan.problems.extend(_hard_link_problems(key_path))
+            plan.session_records[name] = SessionRecord(pid, _identity(before), companions)
+        except OSError:
+            plan.problems.append(f"can't read {path} or its keys. Check permissions and symlinks, then lock again")
 
 
 def _raise_walk_error(err: OSError) -> None:
@@ -513,11 +868,6 @@ def vaulted_history_lines(settings: SweepSettings, vault_paths: tuple[str, ...])
     return len(split_history(read_lines(settings.history), vault_paths)[1])
 
 
-def backup_names(settings: SweepSettings) -> set[str]:
-    """Snapshot before lock starts. If unreadable, no name is known to predate the lock."""
-    return set(_list(settings.file_history) or [])
-
-
 def _other_project_sessions(settings: SweepSettings, roots: tuple[SweepRoot, ...], candidates: set[str]) -> set[str]:
     """Only a real transcript in a non-vault project can clear a new, unknown backup."""
     projects = os.path.realpath(settings.projects_dir)
@@ -525,10 +875,15 @@ def _other_project_sessions(settings: SweepSettings, roots: tuple[SweepRoot, ...
         return set()
     found: set[str] = set()
     for name in _list(projects) or []:
+        # A migration copy holds the very same sessions as its closed image.
+        if name.endswith(".plain"):
+            continue
         path = os.path.join(projects, name)
         if os.path.islink(path) or not os.path.isdir(path) or under_sweep_roots(path, roots):
             continue
         for sid in candidates - found:
+            if not SESSION_RE.fullmatch(sid):
+                continue
             transcript = os.path.join(path, f"{sid}.jsonl")
             if not os.path.islink(transcript) and os.path.isfile(transcript):
                 found.add(sid)
@@ -544,8 +899,9 @@ def traces_left(
     known_pastes: set[str],
     before_close: SweepPaths | None = None,
     *,
-    initial_backups: set[str] | None = None,
+    check: SessionCheck | None = None,
     pending_projects: set[str] | None = None,
+    process_table: ProcessTable | None = None,
 ) -> dict[str, object]:
     """What belongs in the vault but sits outside it now, for a check after the images close.
 
@@ -560,6 +916,9 @@ def traces_left(
     if before_close is not None:
         paths.roots += before_close.roots
         paths.projects.update(before_close.projects)
+        paths.project_owners = {name: owners.copy() for name, owners in before_close.project_owners.items()}
+        paths.other_sessions.update(before_close.other_sessions)
+        paths.scratch_ids.update(before_close.scratch_ids)
     if pending_projects is not None:
         paths.projects.update(pending_projects)
     unreadable: list[str] = []
@@ -571,7 +930,15 @@ def traces_left(
     # A damaged line can still identify a project even though it stays in kept.
     matched: set[str] = set()
     kept, vaulted, problems = _inspect_history(lines, paths, vault_paths, matched_projects=matched)
+    if check is not None:
+        check.damaged_history = bool(problems)
+    plan = SweepPlan(settings.history, None, paths, session_ids=set(session_ids), process_table=process_table)
+    try:
+        _discover_sessions(settings, vault_paths, plan, closed=True)
+    except FinvaultError as exc:
+        plan.problems.append(str(exc))
     if pending_projects is not None:
+        matched.update(paths.outside_cwds)
         for project in matched - pending_projects:
             try:
                 if under_sweep_roots(project, current):
@@ -581,8 +948,19 @@ def traces_left(
                 # mode-000 mountpoint. Keep the match for closed retries.
                 pass
             pending_projects.add(project)
-    if problems:
-        out["problems"] = problems
+    _session_stores(settings, plan, closed_roots=current, check=check)
+    problems.extend(
+        warning
+        for folder, warning in paths.outside_projects.items()
+        if before_close is None or folder not in before_close.outside_projects
+    )
+    if plan.mcp_logs:
+        out["mcp_log_folders"] = plan.mcp_logs
+    environments = set(plan.session_env)
+    # Live records already reported before detach are deliberately left in
+    # place. A record that appeared during detach is still a late write.
+    new_live = paths.live_records - (before_close.live_records if before_close else set())
+    records = plan.session_records.keys() | new_live
     if vaulted:
         out["history_lines"] = len(vaulted)
     # A paste another project's lines still use is shared, not a vault trace (as in pastes_to_move).
@@ -600,22 +978,36 @@ def traces_left(
     fh_names = _list(settings.file_history)
     if fh_names is None:
         unreadable.append(settings.file_history)
-    backups = set(fh_names or []) & session_ids
-    if initial_backups is not None:
+    backups = set(fh_names or []) & plan.session_ids
+    if check is not None:
         # Even the last project listing can race a writer inside detach. Do
-        # not move an unidentified backup, but don't certify it as safe either.
-        new = set(fh_names or []) - initial_backups - session_ids
+        # not move unidentified files, but don't certify them as safe either.
+        new = set(fh_names or []) - check.backups - plan.session_ids
         candidates = {sid for sid in new if not os.path.isfile(os.path.join(settings.file_history, sid))}
-        backups |= candidates - _other_project_sessions(settings, paths.roots, candidates)
+        other = paths.other_sessions | _other_project_sessions(
+            settings, paths.roots, candidates | check.new_environments | set(check.new_records.values())
+        )
+        backups |= candidates - other
+        environments |= check.new_environments - other
+        records.update(name for name, sid in check.new_records.items() if sid not in other)
     if backups:
         out["file_history_folders"] = sorted(backups)
+    if environments:
+        out["session_env_folders"] = sorted(environments)
+    if records:
+        out["session_records"] = sorted(records)
     try:
-        scratch = _scratch_folders(settings)
+        scratch = _scratch_folders(settings, plan)
     except FinvaultError:
         unreadable.append(settings.scratch_root)
     else:
         if scratch:
             out["scratch_folders"] = scratch
+    problems.extend(plan.problems)
+    if check is not None:
+        check.incomplete = bool(plan.problems)
+    if problems:
+        out["problems"] = problems
     # Folders inside a closed, mode-000 image are expected to be unreadable.
     outside: list[str] = []
     for folder in unreadable:
@@ -764,7 +1156,15 @@ def _symlink_in(link: str, dst: str, *, paste: bool) -> str:
             target = _free_name(dst, paste=paste)
 
 
-def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True, paste: bool = False) -> str:
+def move_file(
+    src: str,
+    dst: str,
+    root: str,
+    *,
+    allow_symlink: bool = True,
+    paste: bool = False,
+    expected: tuple[int, ...] | None = None,
+) -> str:
     """Move one file below ``root``. Number conflicting backups and refuse conflicting pastes.
 
     The copy is written to a new private file and linked in, so an entry put
@@ -776,6 +1176,8 @@ def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True, past
     folder = os.path.dirname(dst)
     ensure_dir_inside(folder, root, DIR_MODE)
     before = os.lstat(src)
+    if expected is not None and _identity(before) != expected:
+        raise ConcurrentChangeError(src)
     if (paste or not allow_symlink) and stat.S_ISLNK(before.st_mode):
         raise FinvaultError(f"{src} is a symlink", "replace it with the file it points to, or remove it")
     problems = _hard_link_problems(src)
@@ -801,13 +1203,15 @@ def move_file(src: str, dst: str, root: str, *, allow_symlink: bool = True, past
     raise FinvaultError(f"{src} is not a regular file or symlink", "move or delete it by hand, then lock again")
 
 
-def move_tree(src: str, dst: str, root: str, *, progress: SweepProgress | None = None) -> int:
+def move_tree(
+    src: str, dst: str, root: str, *, progress: SweepProgress | None = None, session_data: bool = False
+) -> int:
     """Move a folder into the vault below ``root`` file by file, merging with what is there."""
     if os.path.islink(src) or not os.path.isdir(src):
         raise FinvaultError(f"{src} is a symlink or not a folder", "finvault won't follow it; move it by hand")
     if progress is None:
         progress = SweepProgress()
-    initial = progress.backup_files
+    initial = progress.session_files if session_data else progress.backup_files
     for dirpath, dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
         rel = os.path.relpath(dirpath, src)
         target = dst if rel == "." else os.path.join(dst, rel)
@@ -815,12 +1219,17 @@ def move_tree(src: str, dst: str, root: str, *, progress: SweepProgress | None =
         for name in list(dirnames):
             full = os.path.join(dirpath, name)
             if os.path.islink(full):
+                if session_data:
+                    raise ConcurrentChangeError(full)
                 move_file(full, os.path.join(target, name), root)
                 dirnames.remove(name)
                 progress.backup_files += 1
         for name in filenames:
-            move_file(os.path.join(dirpath, name), os.path.join(target, name), root)
-            progress.backup_files += 1
+            move_file(os.path.join(dirpath, name), os.path.join(target, name), root, allow_symlink=not session_data)
+            if session_data:
+                progress.session_files += 1
+            else:
+                progress.backup_files += 1
     for dirpath, _dirnames, _files in os.walk(src, topdown=False):
         try:
             os.rmdir(dirpath)
@@ -828,7 +1237,7 @@ def move_tree(src: str, dst: str, root: str, *, progress: SweepProgress | None =
             if exc.errno == errno.ENOTEMPTY:
                 raise ConcurrentChangeError(dirpath) from exc
             raise
-    return progress.backup_files - initial
+    return (progress.session_files if session_data else progress.backup_files) - initial
 
 
 def _open_scratch_root(root: str) -> int | None:
@@ -843,35 +1252,67 @@ def _open_scratch_root(root: str) -> int | None:
         raise FinvaultError(f"can't read {root}", "check scratch_root and its permissions, then lock again") from exc
 
 
-def _scratch_folders(settings: SweepSettings, warnings: list[str] | None = None) -> list[str]:
-    root = settings.scratch_root
+def _scratch_parent(root: str, numbered: bool) -> int | None:
     fd = _open_scratch_root(root)
-    if fd is None:
-        return []
-    folders: list[str] = []
+    if fd is None or not numbered:
+        return fd
     try:
-        for name in scratch_matches(os.listdir(fd), settings.scratch_globs):
-            path = os.path.join(root, name)
-            mode = os.lstat(name, dir_fd=fd).st_mode
-            if stat.S_ISDIR(mode):
-                folders.append(path)
-            elif warnings is not None:
-                reason = "is a symlink" if stat.S_ISLNK(mode) else "is not a directory"
-                warnings.append(f"leaving {path} alone because it {reason}")
+        return os.open("s", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    except FileNotFoundError:
+        return None
     except OSError as exc:
-        raise FinvaultError(f"can't check {root}", "check its permissions, then lock again") from exc
+        raise FinvaultError(f"can't open {root}/s", "check it is a real, readable folder, then lock again") from exc
     finally:
         os.close(fd)
+
+
+def _scratch_folders(settings: SweepSettings, plan: SweepPlan) -> list[str]:
+    root = settings.scratch_root
+    ids = plan.paths.scratch_ids
+    folders: list[str] = []
+    for numbered in (False, True):
+        if numbered and not ids:
+            continue
+        fd = _scratch_parent(root, numbered)
+        if fd is None:
+            continue
+        parent = os.path.join(root, "s") if numbered else root
+        try:
+            names = sorted(ids) if numbered else scratch_matches(os.listdir(fd), settings.scratch_globs)
+            for name in names:
+                if name == "s":
+                    continue  # Never remove the container shared by all sessions.
+                path = os.path.join(parent, name)
+                try:
+                    mode = os.lstat(name, dir_fd=fd).st_mode
+                except FileNotFoundError:
+                    if not numbered:
+                        raise  # A directly listed entry disappeared during the check.
+                    # A transcript can refer to scratch deleted by a previous sweep.
+                    continue
+                if stat.S_ISDIR(mode):
+                    if not numbered and plan.paths.encoded_candidate(name) and not _owns_project_folder(path, plan):
+                        continue
+                    folders.append(path)
+                else:
+                    reason = "is a symlink" if stat.S_ISLNK(mode) else "is not a directory"
+                    plan.warnings.append(f"leaving {path} alone because it {reason}")
+        except OSError as exc:
+            raise FinvaultError(f"can't check {parent}", "check its permissions, then lock again") from exc
+        finally:
+            os.close(fd)
     return folders
 
 
 def _delete_scratch(path: str, scratch_root: str) -> bool:
-    if os.path.dirname(path) != os.path.normpath(scratch_root):
+    root = os.path.normpath(scratch_root)
+    parent, name = os.path.split(path)
+    numbered = parent == os.path.join(root, "s") and bool(re.fullmatch("[0-9]+", name))
+    if not numbered and (parent != root or name in ("", ".", "..", "s")):
         raise FinvaultError(f"refusing to delete {path} outside {scratch_root}", "check scratch_root, then lock again")
-    fd = _open_scratch_root(scratch_root)
+    fd = _scratch_parent(root, numbered)
     if fd is None:
         return False
-    name = os.path.basename(path)
     try:
         try:
             mode = os.lstat(name, dir_fd=fd).st_mode
@@ -1056,7 +1497,7 @@ def read_lines(path: str) -> list[bytes]:
 def _ensure_archive(archive_dir: str, vault_root: str, *, create: bool) -> None:
     try:
         ensure_dir_inside(archive_dir, vault_root, DIR_MODE, create=create)
-        for name in (ARCHIVE_HISTORY, ARCHIVE_PASTE_CACHE, ARCHIVE_FILE_HISTORY, ARCHIVE_OVERFLOW):
+        for name in (ARCHIVE_HISTORY, ARCHIVE_PASTE_CACHE, ARCHIVE_FILE_HISTORY, ARCHIVE_OVERFLOW, ARCHIVE_SESSIONS):
             entry = os.path.join(archive_dir, name)
             try:
                 mode = os.lstat(entry).st_mode
@@ -1131,10 +1572,58 @@ def apply_sweep(
             progress=progress,
         )
         counts["file_history_folders"] += 1
+    try:
+        _move_session_stores(plan, settings, os.path.join(archive_dir, ARCHIVE_SESSIONS), vault_root, progress)
+    except FileNotFoundError as exc:
+        raise ConcurrentChangeError(exc.filename or "a Claude Code session file") from exc
     for path in plan.scratch:
         if _delete_scratch(path, settings.scratch_root):
             counts["scratch_folders"] += 1
     return progress.report()
+
+
+def _move_session_stores(
+    plan: SweepPlan, settings: SweepSettings, sessions: str, vault_root: str, progress: SweepProgress
+) -> None:
+    for folder, store, names, count in (
+        (settings.caches_dir, "mcp-logs", plan.mcp_logs, "mcp_log_folders"),
+        (settings.session_env, "session-env", plan.session_env, "session_env_folders"),
+    ):
+        for name in names:
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                raise ConcurrentChangeError(folder)
+            move_tree(
+                os.path.join(folder, name),
+                os.path.join(sessions, store, name),
+                vault_root,
+                progress=progress,
+                session_data=True,
+            )
+            progress.counts[count] += 1
+    for name, record in plan.session_records.items():
+        src = os.path.join(settings.sessions_dir, name)
+        if (
+            not stat.S_ISDIR(os.lstat(settings.sessions_dir).st_mode)
+            or _identity(os.lstat(src)) != record.identity
+            or plan.process_table is None
+            or record.pid in plan.process_table()
+        ):
+            raise ConcurrentChangeError(src)
+        # The JSON record identifies its keys on a retry, so move it last.
+        for key, identity in record.keys.items():
+            move_file(
+                os.path.join(settings.sessions_dir, key),
+                os.path.join(sessions, "sessions", key),
+                vault_root,
+                allow_symlink=False,
+                expected=identity,
+            )
+            progress.session_files += 1
+        move_file(
+            src, os.path.join(sessions, "sessions", name), vault_root, allow_symlink=False, expected=record.identity
+        )
+        progress.session_files += 1
+        progress.counts["session_records"] += 1
 
 
 def restore_history(settings: SweepSettings, archive_dir: str, vault_root: str) -> dict[str, object]:

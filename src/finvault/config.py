@@ -33,6 +33,9 @@ _SWEEP_KEYS = {
     "file_history",
     "paste_cache",
     "projects_dir",
+    "session_env",
+    "sessions_dir",
+    "caches_dir",
     "scratch_root",
     "scratch_globs",
 }
@@ -59,6 +62,9 @@ class SweepSettings:
     file_history: str
     paste_cache: str
     projects_dir: str
+    session_env: str
+    sessions_dir: str
+    caches_dir: str
     scratch_root: str
     scratch_globs: tuple[str, ...]
 
@@ -245,6 +251,9 @@ def _parse_sweep(table: object, folders: tuple[Folder, ...], home: str, uid: int
         file_history=sub("file_history", "file-history"),
         paste_cache=sub("paste_cache", "paste-cache"),
         projects_dir=sub("projects_dir", "projects"),
+        session_env=sub("session_env", "session-env"),
+        sessions_dir=sub("sessions_dir", "sessions"),
+        caches_dir=_expand(raw.get("caches_dir", "~/Library/Caches/claude-cli-nodejs"), "sweep.caches_dir", home),
         scratch_root=scratch_root,
         scratch_globs=globs,
     )

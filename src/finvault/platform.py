@@ -62,11 +62,13 @@ class Platform(Protocol):
     def attached_images(self) -> list[Attached]: ...
     def is_mount(self, path: str) -> bool: ...
     def create_image(self, image: str, size_mb: int, volname: str, passphrase: str) -> None: ...
+    def resize_limits(self, image: str, passphrase: str) -> tuple[int, int]: ...
+    def resize_image(self, image: str, size: str, passphrase: str) -> None: ...
     def attach(self, image: str, mountpoint: str, passphrase: str, *, readonly: bool = False) -> None: ...
     def detach(self, device: str) -> None: ...
     def check_passphrase(self, image: str, passphrase: str) -> bool: ...
     def create_archive(self, out: str, srcfolders: Sequence[str], volname: str, passphrase: str) -> None: ...
-    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None: ...
+    def rsync(self, src: str, dst: str, name: str = "<name>", *, delete: bool = False) -> None: ...
     def open_files(self, path: str, *, recursive: bool = False) -> list[Process]: ...
     def hc_terminals(self) -> list[Terminal] | None: ...
     def hc_kill(self, address: str) -> None: ...
@@ -295,6 +297,28 @@ class MacPlatform:
         proc = self._run(argv, stdin=_stdin_pass(passphrase))
         self._check(proc, f"creating {image}", "check free disk space and that the image does not exist")
 
+    def resize_limits(self, image: str, passphrase: str) -> tuple[int, int]:
+        """Minimum safe size and current cap in MB, rounded up from 512-byte sectors."""
+        proc = self._run(["hdiutil", "resize", "-limits", "-stdinpass", image], stdin=_stdin_pass(passphrase))
+        self._check(proc, f"checking the size of {image}", "lock the image and check it with Disk Utility")
+        rows = re.findall(rb"^[ \t]*(\d{1,20})[ \t]+(\d{1,20})[ \t]+\d+[ \t]*$", proc.stdout, re.MULTILINE)
+        if len(rows) == 1:
+            minimum, current = map(int, rows[0])
+            if 0 < minimum <= current:
+                return size_mb(minimum * 512), size_mb(current * 512)
+        raise FinvaultError(
+            f"can't determine the resize limits for {image}",
+            "check the image in Disk Utility before trying to resize it again",
+        )
+
+    def resize_image(self, image: str, size: str, passphrase: str) -> None:
+        argv = ["hdiutil", "resize", "-size", size, "-stdinpass", image]
+        self._check(
+            self._run(argv, stdin=_stdin_pass(passphrase)),
+            f"resizing {image}",
+            "check that the image is closed, the size is supported and the disk has space, then retry",
+        )
+
     def attach(self, image: str, mountpoint: str, passphrase: str, *, readonly: bool = False) -> None:
         argv = ["hdiutil", "attach", "-stdinpass", "-nobrowse", "-owners", "on", "-mountpoint", mountpoint]
         if readonly:
@@ -348,7 +372,7 @@ class MacPlatform:
             "check permissions and locked files in the .plain folders and free space in the state folder",
         )
 
-    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None:
+    def rsync(self, src: str, dst: str, name: str = "<name>", *, delete: bool = False) -> None:
         argv = ["rsync", "-aE"]
         if delete:
             # A stale copy may even have the same size and mtime as the source.
@@ -358,7 +382,8 @@ class MacPlatform:
         hint = "check the files and permissions reported by rsync, then retry migration"
         if b"No space left on device" in proc.stderr:
             hint = (
-                "check free disk space. If the image is full, rename the closed image aside, "
+                f"check free disk space. If the image is full, run finvault resize {name} <bigger size> "
+                f"once it is closed, then retry finvault migrate {name}. To start over, rename the closed image aside, "
                 "raise size in the config, then run finvault init and finvault migrate for this folder"
             )
         self._check(proc, f"copying {src}", hint)

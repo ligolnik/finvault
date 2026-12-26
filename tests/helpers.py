@@ -60,6 +60,7 @@ class FakePlatform:
     def __init__(self) -> None:
         self.mounts: dict[str, str] = {}  # real image path -> mountpoint
         self.devices: dict[str, str] = {}
+        self.limits: dict[str, tuple[int, int]] = {}
         self.busy: dict[str, list[Process]] = {}
         self.terminals: list[Terminal] | None = []
         self.parents: dict[int, int] = {}  # faked process table: pid -> parent pid
@@ -88,9 +89,20 @@ class FakePlatform:
 
     def create_image(self, image: str, size_mb: int, volname: str, passphrase: str) -> None:
         self.calls.append(("create", image, str(size_mb), volname))
+        self.limits[image] = (1, size_mb)
         os.makedirs(self._content(image))
         with open(os.path.join(image, "passphrase"), "w") as fh:
             fh.write(passphrase)
+
+    def resize_limits(self, image: str, passphrase: str) -> tuple[int, int]:
+        if not self._check_pw(image, passphrase):
+            raise FinvaultError("wrong passphrase", "try again")
+        return self.limits[image]
+
+    def resize_image(self, image: str, size: str, passphrase: str) -> None:
+        minimum, _current = self.resize_limits(image, passphrase)
+        self.calls.append(("resize", image, size))
+        self.limits[image] = (minimum, int(size[:-1]) * vault.SIZE_UNITS[size[-1]])
 
     def attach(self, image: str, mountpoint: str, passphrase: str, *, readonly: bool = False) -> None:
         self.calls.append(("attach", image, mountpoint))
@@ -152,11 +164,11 @@ class FakePlatform:
         with open(out, "w") as fh:
             fh.write("fake dmg\n")
 
-    def rsync(self, src: str, dst: str, *, delete: bool = False) -> None:
+    def rsync(self, src: str, dst: str, name: str = "<name>", *, delete: bool = False) -> None:
         self.calls.append(("rsync", src, dst))
         if delete:
-            for name in set(os.listdir(dst)) - VOLUME_ENTRIES:
-                path = os.path.join(dst, name)
+            for entry in set(os.listdir(dst)) - VOLUME_ENTRIES:
+                path = os.path.join(dst, entry)
                 if os.path.isdir(path) and not os.path.islink(path):
                     shutil.rmtree(path)
                 else:

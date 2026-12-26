@@ -109,17 +109,19 @@ Waiting to be swept: 3 history lines, 1 paste file
 | Command | What it does |
 |---|---|
 | `finvault init <name>` | Create the encrypted image for a folder in `<state_dir>/images/` (mode 700). Asks for the passphrase. On the first image it asks twice (12 characters minimum). Later images must use the same one: it is checked against an existing image, locked or unlocked. |
+| `finvault resize <name> <size>` | Change a closed image's cap, for example `finvault resize docs 50g`. Asks for the passphrase and reports the old and new caps in MB. |
 | `finvault migrate <name>` | Hash every file, copy the folder into its image with `rsync -aE` at a temporary path, restore creation and modification times, check the copy, rename the original to `<path>.plain`, unlock the image at the real path and check both copies again. **Keeps the original.** |
 | `finvault archive` | Build a read-only, encrypted, compressed image in `<state_dir>/archive/` from the folders found at each configured `<path>.plain`, check the image, recheck the originals and list them in `next`. |
 | `finvault unlock` | Ask for and check the passphrase once while the mountpoints stay locked. Check each mountpoint for files and keep it at mode 000 until its image is mounted. |
 | `finvault lock [--force] [--skip-sweep]` | Refuse while any process has files open in the vault (`lsof`), listing the `hc` terminals those processes run under. A terminal is matched by process ancestry (each busy pid's parents up to a terminal's pid or foreground pid from `hc get`), never by the folder it started in. `--force` ends those terminals with `hc kill`, except any terminal `finvault` itself runs under (`"self": true`). Then sweep, close every image including temporary migration and archive mounts, and set each closed folder to mode 000. See [When lock needs another step](#when-lock-needs-another-step). |
-| `finvault status` | Which images are unlocked, any temporary images still mounted, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. |
+| `finvault status` | Which images are unlocked, any temporary images still mounted, busy processes, the `hc` terminals they run under, and how much is waiting to be swept. An image with plain files still at its path and no `.plain` copy shows `migrated: false` and a `next` step. |
 | `finvault verify` | Check each unlocked image against the checksum list saved inside it at migration. |
 | `finvault sweep [--dry-run]` | Run the sweep by itself (needs the sweep archive folder unlocked unless `--dry-run`). |
 | `finvault restore-history` | Merge the swept history lines back into `history.jsonl` in timestamp order, and copy back missing paste files. A paste already there with different content is left alone and listed under `paste_files_differing`. |
 
 Exit codes: `0` success, `1` failure, `2` usage error, `3` vault busy, `4` checksum mismatch,
-`5` a shared file changed during the run. Exit `5` can follow a partial sweep. It is always safe to run the command again.
+`5` a shared file changed during the run, `130` interrupted while closing images.
+Exit `5` can follow a partial sweep. It is always safe to run the command again.
 
 `verify` compares against the list saved at migration, so files you edited since then
 show as changed. That's expected after normal use. Along with contents, file modes, paths
@@ -132,6 +134,10 @@ times of regular files and subfolders. Older lists still work without date check
 `lock` checks the final list of attached images, including any that appeared while it was
 closing others. It exits `1` if any check fails, except when busy images are the only problem.
 
+- If you press Ctrl-C while images are closing, lock checks the closed mountpoints without reopening
+  them and reports any files it finds there. It exits `130` with `interrupted: true`, `closed` and
+  `still_open` in the JSON. Run `finvault lock` again to finish.
+  If a required image closed first or verification is pending, unlock and lock again.
 - If images stay busy after retries, they remain open. Wait a minute and run `finvault lock` again.
   Busy images alone give exit `3`. If another check also fails, lock exits `1`.
 - `not_in_vault` lists configured paths without an image or with files still outside a closed image.
@@ -197,9 +203,25 @@ the listed files. Changes in `.plain` may be newer than the image or archive.
 
 ### When a folder outgrows its image
 
-Run `finvault lock` and check that the image is closed. Then run
-`hdiutil resize -size <new> <image>`, using a larger total size such as `16g` and the path
-`<state_dir>/images/<name>.sparsebundle`. Run `finvault unlock` to use the extra space.
+The sweep archive shares its folder's space, and projects images can fill as transcripts grow.
+Check free space on the Mac too. To raise the cap, lock the image and run `finvault resize docs 50g`,
+substituting the folder name and a larger total size. Use a positive whole number followed by
+`m`, `g` or `t`. The command leaves the image closed and refuses sizes below the minimum macOS
+reports for its contents. The JSON fields `old_size_mb` and `new_size_mb` give the measured caps.
+Editing the config affects future image creation only.
+
+If a full archive prevents locking, quit programs using the vault and run these commands in order.
+The skipped sweep leaves traces outside the vault until the final lock succeeds.
+
+```sh
+finvault lock --skip-sweep
+finvault resize docs 50g
+finvault unlock
+finvault lock
+```
+
+If the first `migrate` ran out of room during the copy, resize the closed image, then retry
+`finvault migrate docs`. The original stays at its path until the copy passes verification.
 
 ## Daily routine
 
@@ -230,6 +252,10 @@ inside the vault:
 - `session-env/<sessionId>/` holds each vault session's environment.
 - `sessions/<pid>.json` and its `<pid>.<hex>.key` files move together for vault sessions whose process has stopped. A live process's record and keys stay in place with a warning. Quit the process and sweep again.
 - `~/Library/Caches/claude-cli-nodejs/<encoded project>/` holds a project's MCP server logs. Set `sweep.caches_dir` to override the cache root. The other stores default to paths under `sweep.claude_dir` (`~/.claude`).
+
+For hard-linked backups, logs, environments, records and keys, the sweep checks that every name
+is eligible to move. It copies the file once and verifies all links in the archive before removing
+the sources. A link to another project's files or to a running session's record or key blocks the sweep.
 
 finvault identifies sessions by their `<sessionId>.jsonl` transcripts in vaulted project folders.
 It also checks folders whose encoded names match a vault path or start with that name and a dash.
@@ -264,6 +290,9 @@ sensitivity. If a folder is gone, it compares the missing part of the path from 
 existing parent. During `lock`, it remembers the project paths it matched so it can also check
 for late writes after the images close.
 
+`status` and `sweep --dry-run` skip empty mode-000 projects mountpoints whose images are closed.
+Unlock the projects folders for a complete session count and before running the sweep.
+
 `lock` plans the sweep again after each pass and closes the images only once nothing is left to move.
 The totals include work completed before a retry. If a file keeps changing, `lock` leaves the images
 open and reports partial progress under `sweep`, including individual backups moved from unfinished
@@ -272,7 +301,7 @@ sessions (`file_history_files`) and individual MCP log, environment, record and 
 `copies_retained` counts the copies kept while finvault retries the move.
 It also refuses to close anything while the sweep can't check everything it must move: a projects,
 `file-history`, `paste-cache`, session, MCP log or scratch folder it can't read, a `file-history` session that is a symlink,
-a `history.jsonl`, paste or backup with a second hard link, or a temp file a killed history rewrite or
+a hard-linked `history.jsonl` or paste, a file with a link outside the sweep, or a temp file a killed history rewrite or
 paste restore left behind (`.history.jsonl.*.tmp`, `paste-cache/.finvault-*.tmp`). The reasons are listed under `problems`; fix them, or
 use `lock --skip-sweep` to close without sweeping. After skipping, run `finvault unlock` and then
 `finvault lock`. An ordinary lock with the images still closed reports the skipped sweep as `unverified`.

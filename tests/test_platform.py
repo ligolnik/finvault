@@ -158,7 +158,8 @@ class PassphraseTransportTest(unittest.TestCase):
         self.assertIn("permissions", ctx.exception.hint)
 
     def run_with_fake_subprocess(self, action: str) -> list[Any]:
-        done = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        limits = b" min\t cur\t max\n 2049\t 131072\t 4294967296\n"
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout=limits, stderr=b"")
         with mock.patch("finvault.platform.subprocess.run", return_value=done) as run:
             p = MacPlatform(hc_command="hc-not-called")
             if action == "create":
@@ -167,12 +168,16 @@ class PassphraseTransportTest(unittest.TestCase):
                 p.attach("/v/i.sparsebundle", "/work/Docs", SECRET)
             elif action == "check":
                 p.check_passphrase("/v/i.sparsebundle", SECRET)
+            elif action == "limits":
+                self.assertEqual(p.resize_limits("/v/i.sparsebundle", SECRET), (2, 64))
+            elif action == "resize":
+                p.resize_image("/v/i.sparsebundle", "50g", SECRET)
             else:
                 p.create_archive("/v/a.dmg", ["/work/Docs.plain"], "finvault-archive", SECRET)
         return run.call_args_list
 
     def test_passphrase_goes_only_to_stdin(self) -> None:
-        for action in ("create", "attach", "check", "archive"):
+        for action in ("create", "attach", "check", "archive", "limits", "resize"):
             with self.subTest(action=action):
                 calls = self.run_with_fake_subprocess(action)
                 self.assertEqual(len(calls), 1)
@@ -182,6 +187,25 @@ class PassphraseTransportTest(unittest.TestCase):
                 self.assertIn("-stdinpass", argv)
                 self.assertEqual(kwargs["input"], SECRET.encode() + b"\0")
                 self.assertNotIn("env", kwargs)
+
+    def test_resize_commands_and_unreadable_limits(self) -> None:
+        for action, flags in (("limits", ["-limits"]), ("resize", ["-size", "50g"])):
+            argv = self.run_with_fake_subprocess(action)[0].args[0]
+            self.assertEqual(argv, ["hdiutil", "resize", *flags, "-stdinpass", "/v/i.sparsebundle"])
+        for stdout in (b"", b"min cur max\n?\t0\t0\n", b"100 50 500\n"):
+            done = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=b"")
+            with mock.patch("finvault.platform.subprocess.run", return_value=done), self.assertRaises(FinvaultError):
+                MacPlatform().resize_limits("/v/i.sparsebundle", SECRET)
+
+    def test_copy_failure_points_to_resize(self) -> None:
+        failed = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"No space left on device")
+        with mock.patch("finvault.platform.subprocess.run", return_value=failed):
+            with self.assertRaises(FinvaultError) as ctx:
+                MacPlatform().rsync("/elsewhere", "/mnt/docs")
+            self.assertIn("finvault resize", ctx.exception.hint)
+            with self.assertRaises(FinvaultError) as ctx:
+                MacPlatform().rsync("/elsewhere", "/mnt/docs", "docs")
+            self.assertIn("finvault resize docs", ctx.exception.hint)
 
     def test_wrong_passphrase_message(self) -> None:
         failed = subprocess.CompletedProcess(

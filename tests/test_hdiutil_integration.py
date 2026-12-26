@@ -223,6 +223,23 @@ class HdiutilIntegrationTest(TempDirTest):
         self.assertNotIn(b"marker-a", Path(str(arch.data["archive"])).read_bytes())
         self.assertEqual(self.platform.killed, [])
 
+    def test_resize_closed_image_keeps_its_files(self) -> None:
+        cfg, deps = self.make_vault("resize", "integration passphrase")
+        docs = cfg.folder("docs").path
+        vault.init(cfg, deps, "docs")
+        vault.migrate(cfg, deps, "docs")
+        before = os.statvfs(docs)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        out = vault.resize(cfg, deps, "docs", "128m")
+        self.assertEqual(out.data["old_size_mb"], 64)
+        self.assertEqual(out.data["new_size_mb"], 128)
+        self.assertFalse(os.path.ismount(docs))
+        self.assertEqual(os.stat(docs).st_mode & 0o777, 0)
+        self.assertEqual(vault.unlock(cfg, deps).exit_code, 0)
+        after = os.statvfs(docs)
+        self.assertGreater(after.f_blocks * after.f_frsize, before.f_blocks * before.f_frsize)
+        self.assertEqual(vault.verify(cfg, deps).exit_code, 0)
+
     def test_two_vaults_with_different_passphrases(self) -> None:
         cfg_a, deps_a = self.make_vault("a", "integration passphrase a")
         cfg_b, deps_b = self.make_vault("b", "integration passphrase b")

@@ -40,6 +40,27 @@ class RenderTest(unittest.TestCase):
         }
         self.assertIn("Swept before stopping: 1 backup file, 2 session data files", text(payload))
 
+    def test_resize_shows_both_caps(self) -> None:
+        out = text({"command": "resize", "name": "docs", "old_size_mb": 1024, "new_size_mb": 51200})
+        self.assertEqual(out, "Resized the image for docs from 1024 MB to 51200 MB\n")
+
+    def test_interrupted_lock_names_closed_and_open_images(self) -> None:
+        out = text({"ok": False, "command": "lock", "interrupted": True, "closed": ["docs"], "still_open": ["notes"]})
+        self.assertEqual(out, "interrupted: closed docs; still open: notes. Run finvault lock again to finish\n")
+
+    def test_status_names_the_next_step_for_plain_files_with_an_image(self) -> None:
+        folder = {
+            "name": "docs",
+            "path": f"{HOME}/Docs",
+            "image": True,
+            "migrated": False,
+            "next": "finvault migrate docs",
+        }
+        out = text({"command": "status", "folders": [folder]})
+        self.assertIn("not migrated (image exists, files still plain)", out)
+        self.assertIn("finvault migrate docs", out)
+        self.assertNotIn("locked", out)
+
     def test_status_shows_each_folder_terminals_holders_and_pending_sweep(self) -> None:
         out = text(
             {

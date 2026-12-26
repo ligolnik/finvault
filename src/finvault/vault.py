@@ -22,10 +22,11 @@ from typing import Concatenate, ParamSpec
 from finvault import macattrs
 from finvault import manifest as mf
 from finvault import sweep as sw
-from finvault.config import Config, Folder
+from finvault.config import SIZE_RE, Config, Folder
 from finvault.errors import (
     EXIT_BUSY,
     EXIT_FAILURE,
+    EXIT_INTERRUPTED,
     EXIT_MISMATCH,
     EXIT_OK,
     ConcurrentChangeError,
@@ -239,6 +240,8 @@ def _detach_image(cfg: Config, deps: Deps, image: str) -> None:
 
 
 def _parse_size(size: str) -> int:
+    if not SIZE_RE.fullmatch(size) or len(size) > 20:
+        raise FinvaultError("invalid image size", "write it like '500m', '8g' or '1t'")
     return int(size[:-1]) * SIZE_UNITS[size[-1]]
 
 
@@ -344,6 +347,29 @@ def init(cfg: Config, deps: Deps, name: str) -> Outcome:
     return Outcome({"name": name, "image": image, "created": True, "size_mb": size})
 
 
+@_exclusive
+def resize(cfg: Config, deps: Deps, name: str, size: str) -> Outcome:
+    """Resize a closed image, including one whose first migration ran out of space."""
+    folder = cfg.folder(name)
+    image = cfg.image_path(folder)
+    requested = _parse_size(size)
+    check_state(cfg)
+    if os.path.islink(image) or not os.path.isdir(image):
+        raise FinvaultError(f"no usable image for {name}", f"check {image} or run finvault init {name} first")
+    if name in attached_by_folder(cfg, deps):
+        raise FinvaultError(f"the image for {name} is open", "run finvault lock first, then retry resize")
+    pw = deps.ask_passphrase()
+    minimum, old = deps.platform.resize_limits(image, pw)
+    if requested < minimum:
+        raise FinvaultError(
+            f"the image for {name} needs more room than {size}",
+            f"choose a size of at least {minimum}m and run finvault resize {name} again",
+        )
+    deps.platform.resize_image(image, size, pw)
+    _, new = deps.platform.resize_limits(image, pw)
+    return Outcome({"name": name, "old_size_mb": old, "new_size_mb": new})
+
+
 # ---------------------------------------------------------------- migrate
 
 
@@ -382,9 +408,9 @@ def _copy_into_image(deps: Deps, name: str, src: str, tmp: str) -> None:
         raise FinvaultError(f"cannot check the image for {name} ({exc.strerror})", hint) from exc
     if unfinished:
         deps.warn(f"{name}: unfinished earlier migration, refreshing the copy and removing stale files from the image")
-        deps.platform.rsync(src, tmp, delete=True)
+        deps.platform.rsync(src, tmp, name, delete=True)
     else:
-        deps.platform.rsync(src, tmp)
+        deps.platform.rsync(src, tmp, name)
 
 
 def _check_handoff(src: str, plain: str, expected: mf.Manifest, stats: mf.FileStats) -> None:
@@ -926,6 +952,15 @@ def _entry_count(path: str) -> int:
         raise FinvaultError(f"could not check {path} ({exc})", "check the folder permissions and try again") from exc
 
 
+def _seal_if_empty(path: str) -> int:
+    """Return the entry count, including any writes that raced the chmod."""
+    count = _entry_count(path)
+    if not count and _mode(path) != LOCKED_MODE:
+        os.chmod(path, LOCKED_MODE, follow_symlinks=False)
+        count = _entry_count(path)
+    return count
+
+
 def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> tuple[list[str], dict[str, int]]:
     """Set each closed vault folder to mode 000. Never touches a folder with files, or follows a symlink."""
     done: list[str] = []
@@ -936,14 +971,11 @@ def _relock_mountpoints(cfg: Config, deps: Deps, att: dict[str, Attached]) -> tu
         if os.path.islink(f.path):
             # chmod would change the link's target; _not_mode_000 reports it instead.
             continue
-        count = _entry_count(f.path)
-        if not count and _mode(f.path) != LOCKED_MODE:
-            try:
-                os.chmod(f.path, LOCKED_MODE, follow_symlinks=False)
-            except OSError as exc:
-                deps.warn(f"could not secure {f.path} ({exc}); check permissions and run finvault lock")
-                continue
-            count = _entry_count(f.path)
+        try:
+            count = _seal_if_empty(f.path)
+        except OSError as exc:
+            deps.warn(f"could not secure {f.path} ({exc}); check permissions and run finvault lock")
+            continue
         if count:
             files[f.path] = count
             deps.warn(_outside_warning(f.path, count))
@@ -1224,6 +1256,54 @@ def _check_traces(
     return left
 
 
+def _interrupted_lock(cfg: Config, deps: Deps, before: dict[str, Attached], detached: list[str]) -> Outcome:
+    """Ctrl-C can arrive after a detach succeeded but before Python recorded it."""
+    try:
+        # Let hdiutil's listing catch up for the interrupted detach, too.
+        missing_mounts = [
+            f.name
+            for f in cfg.folders
+            if f.name not in detached
+            and is_unlocked_at_path(f, before.get(f.name))
+            and not deps.platform.is_mount(f.path)
+        ]
+        after, mounted = _settled_after_detach(cfg, deps, detached + missing_mounts)
+    except (FinvaultError, OSError) as exc:
+        deps.warn(f"couldn't confirm which images closed ({exc}). Check finvault status and run finvault lock again")
+        after = {name: image for name, image in before.items() if name not in detached}
+        mounted = {mp for image in after.values() for mp in image.mount_points}
+    closed = [name for name in before if name not in after]
+    data: dict[str, object] = {"interrupted": True, "closed": closed, "still_open": list(after)}
+    unprotected: list[str] = []
+    files: dict[str, int] = {}
+    for f in cfg.folders:
+        # A temporary migration mount may have left the original files at f.path.
+        if f.name not in closed or not is_unlocked_at_path(f, before[f.name]):
+            continue
+        try:
+            if (
+                os.path.realpath(f.path) in mounted
+                or deps.platform.is_mount(f.path)
+                or os.path.islink(f.path)
+                or not os.path.isdir(f.path)
+            ):
+                unprotected.append(f.name)
+                continue
+            if count := _seal_if_empty(f.path):
+                files[f.path] = count
+                deps.warn(_outside_warning(f.path, count))
+                if _mode(f.path) != LOCKED_MODE:
+                    unprotected.append(f.name)
+        except (OSError, FinvaultError) as exc:
+            unprotected.append(f.name)
+            deps.warn(f"couldn't secure {f.path} ({exc}). Check its permissions and run finvault lock again")
+    if unprotected:
+        data["not_mode_000"] = unprotected
+    if files:
+        data["files_outside"] = files
+    return Outcome(data, EXIT_INTERRUPTED)
+
+
 @_exclusive
 def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = False) -> Outcome:
     check_state(cfg)
@@ -1259,6 +1339,7 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     sweep_report: dict[str, object] | None = None
     last_plan: sw.SweepPlan | None = None
     pending = _load_pending(cfg)
+    guarded = pending
     if cfg.sweep is not None and attached_folders:
         misplaced = {f.path for f in attached_folders.values() if not is_unlocked_at_path(f, att[f.name])}
         if not skip_sweep and not misplaced:
@@ -1281,22 +1362,34 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
 
     locked: list[str] = []
     failed: list[dict[str, object]] = []
-    for name, image in att.items():
-        if last_plan is not None and cfg.sweep is not None and name in attached_folders:
-            sw.collect_project_sessions(cfg.sweep, (attached_folders[name].path,), last_plan)
-            if not last_plan.is_complete():
-                failed.append({"name": name, "reason": "; ".join(last_plan.problems) + ". Unlock and lock again"})
-                continue
-        try:
-            _detach_image(cfg, deps, image.image_path)
-            locked.append(name)
-        except FinvaultError as exc:
-            failed.append({"name": name, "reason": str(exc), "busy": exc.exit_code == EXIT_BUSY})
-    att_after, mounted = _settled_after_detach(cfg, deps, locked)
-    for name in att_after:
-        if not any(item["name"] == name for item in failed):
-            failed.append({"name": name, "reason": "image is still open. Run finvault lock again"})
-    relocked, files = _relock_mountpoints(cfg, deps, att_after)
+    try:
+        for name, image in att.items():
+            if last_plan is not None and cfg.sweep is not None and name in attached_folders:
+                sw.collect_project_sessions(cfg.sweep, (attached_folders[name].path,), last_plan)
+                if not last_plan.is_complete():
+                    failed.append({"name": name, "reason": "; ".join(last_plan.problems) + ". Unlock and lock again"})
+                    continue
+            try:
+                _detach_image(cfg, deps, image.image_path)
+                locked.append(name)
+            except FinvaultError as exc:
+                failed.append({"name": name, "reason": str(exc), "busy": exc.exit_code == EXIT_BUSY})
+        att_after, mounted = _settled_after_detach(cfg, deps, locked)
+        for name in att_after:
+            if not any(item["name"] == name for item in failed):
+                failed.append({"name": name, "reason": "image is still open. Run finvault lock again"})
+        relocked, files = _relock_mountpoints(cfg, deps, att_after)
+    except KeyboardInterrupt:
+        interrupted = _interrupted_lock(cfg, deps, att, locked)
+        if last_plan is not None and check is not None:
+            # Preserve the pre-detach unverified marker even when saving late writes.
+            try:
+                late = _check_traces(cfg, deps, guarded, last_plan, check)
+                if late:
+                    interrupted.data["written_while_locking"] = late
+            except (FinvaultError, OSError) as exc:
+                deps.warn(f"couldn't check for late writes ({exc}). Unlock and lock again")
+        return interrupted
     not_locked = _not_mode_000(cfg, deps, att_after, locked, relocked, files=files)
     unprotected = _not_in_vault(cfg, att_after)
     leftovers = _mnt_leftovers(cfg, mounted)
@@ -1384,7 +1477,10 @@ def status(cfg: Config, deps: Deps) -> Outcome:
                     f"{f.name} is unlocked at {', '.join(a.mount_points)}, not at {f.path}. Run finvault lock"
                 )
         elif entry["image"] and _has_source_files(f.path):
-            warnings.append(f"{f.path} holds files while its image is closed")
+            if entry["plain_copy"]:
+                warnings.append(f"{f.path} holds files while its image is closed")
+            else:
+                entry.update(migrated=False, next=f"finvault migrate {f.name}")
         folders.append(entry)
     pending: dict[str, object] | None = None
     history_holders: list[dict[str, object]] | None = None
@@ -1447,7 +1543,19 @@ def _preview_sweep(cfg: Config, deps: Deps, att: dict[str, Attached]) -> sw.Swee
     assert cfg.sweep is not None
     folder = cfg.folder(cfg.sweep.archive_folder)
     archive = cfg.sweep_archive_dir() if is_unlocked_at_path(folder, att.get(folder.name)) else None
-    return sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive, process_table=deps.platform.process_parents)
+    protected = frozenset(
+        f.path
+        for f in cfg.folders
+        if f.name not in att
+        and os.path.isdir(cfg.image_path(f))
+        and os.path.isdir(f.path)
+        and not os.path.islink(f.path)
+        and _mode(f.path) == LOCKED_MODE
+        and not _has_source_files(f.path)
+    )
+    return sw.plan_sweep(
+        cfg.sweep, cfg.vault_paths(), archive, process_table=deps.platform.process_parents, protected=protected
+    )
 
 
 def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:

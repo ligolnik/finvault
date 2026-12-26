@@ -17,9 +17,10 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
+from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
 from finvault.config import SweepSettings
@@ -174,6 +175,7 @@ def merge_history(current: list[bytes], archived: list[bytes]) -> list[bytes]:
 
 FileStamp = tuple[int, int, int]
 ProjectOwner = Literal["vault", "other", "unknown"]
+FileId = tuple[int, int]  # device, inode
 
 
 def file_stamp(path: str) -> FileStamp | None:
@@ -299,6 +301,22 @@ class SessionRecord:
     pid: int
     identity: tuple[int, ...]
     keys: dict[str, tuple[int, ...]]
+    has_links: bool
+
+
+@dataclass(frozen=True)
+class PlannedFile:
+    """One name in a linked group, or a session record or key that must move in order."""
+
+    path: str
+    source: str
+    store: str
+    identity: tuple[int, ...]
+    record: str | None = None
+
+    @property
+    def is_record(self) -> bool:
+        return self.record == os.path.basename(self.path)
 
 
 @dataclass
@@ -314,6 +332,7 @@ class SweepPlan:
     session_env: list[str] = field(default_factory=list[str])
     session_records: dict[str, SessionRecord] = field(default_factory=dict[str, SessionRecord])
     process_table: ProcessTable | None = None
+    file_groups: dict[FileId, list[PlannedFile]] = field(default_factory=dict[FileId, list[PlannedFile]])
     scratch: list[str] = field(default_factory=list[str])
     unreadable_projects: list[str] = field(default_factory=list[str])
     problems: list[str] = field(default_factory=list[str])
@@ -321,6 +340,11 @@ class SweepPlan:
     project_folders: dict[str, str] = field(default_factory=dict[str, str])
     session_ids: set[str] = field(default_factory=set[str])
     paste_hashes: set[str] = field(default_factory=set[str])
+
+    def add_file(self, item: PlannedFile) -> FileId:
+        key = item.identity[0], item.identity[1]
+        self.file_groups.setdefault(key, []).append(item)
+        return key
 
     def counts(self) -> dict[str, object]:
         return {
@@ -380,6 +404,7 @@ def plan_sweep(
     archive_dir: str | None = None,
     *,
     process_table: ProcessTable | None = None,
+    protected: frozenset[str] = frozenset(),
 ) -> SweepPlan:
     """Read the shared files and decide what a sweep would move. Changes nothing.
 
@@ -446,7 +471,7 @@ def plan_sweep(
                 plan.problems.extend(_hard_link_problems(paste))
 
     try:
-        _discover_sessions(settings, vault_paths, plan)
+        _discover_sessions(settings, vault_paths, plan, protected=protected)
     except FinvaultError as exc:
         # A failed identity lookup must not hide earlier failures to read shared files.
         plan.problems.append(str(exc))
@@ -466,9 +491,13 @@ def plan_sweep(
                     _recovery_problem(os.path.join(dirpath, f)) for f in dirs + files if _is_recovery(f)
                 )
                 for f in files:
-                    plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
+                    path = os.path.join(dirpath, f)
+                    st = os.lstat(path)
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                        plan.add_file(PlannedFile(path, settings.file_history, ARCHIVE_FILE_HISTORY, _identity(st)))
 
     _session_stores(settings, plan)
+    _plan_file_groups(settings, plan)
     try:
         plan.scratch = _scratch_folders(settings, plan)
     except FinvaultError as exc:
@@ -481,7 +510,12 @@ def _encoded_project(path: str) -> str:
 
 
 def _discover_sessions(
-    settings: SweepSettings, vault_paths: tuple[str, ...], plan: SweepPlan, *, closed: bool = False
+    settings: SweepSettings,
+    vault_paths: tuple[str, ...],
+    plan: SweepPlan,
+    *,
+    closed: bool = False,
+    protected: frozenset[str] = frozenset(),
 ) -> None:
     """Inspect configured projects and possible subprojects. An encoded prefix alone is never proof."""
     paths = plan.paths
@@ -494,11 +528,15 @@ def _discover_sessions(
         return
     # Remember the mapping while all the images are still open. An earlier
     # detach can hide an alias used to locate another image's transcripts.
-    project_root = SweepRoot.capture(projects)
+    project_roots = () if whole else (SweepRoot.capture(projects),)
     for root, identity in zip(vault_paths, current, strict=True):
+        # Only previews omit sealed mountpoints. Keep their identities for
+        # history, cwd matching and the scan of unconfigured projects.
+        if root in protected:
+            continue
         if whole and under_sweep_roots(projects, (identity,)):
             plan.project_folders[root] = projects
-        elif not whole and under_sweep_roots(root, (project_root,)):
+        elif under_sweep_roots(root, project_roots):
             paths.project_owners.setdefault(os.path.basename(root), set())
             plan.project_folders[root] = root
     if not closed:
@@ -684,7 +722,7 @@ def _owns_project_folder(path: str, plan: SweepPlan) -> bool:
     return False
 
 
-def _matching_folders(folder: str, wanted: Callable[[str], bool], plan: SweepPlan) -> list[str]:
+def _matching_folders(folder: str, store: str, wanted: Callable[[str], bool], plan: SweepPlan) -> list[str]:
     matches: list[str] = []
     for name in _store_entries(folder, plan):
         if not wanted(name):
@@ -699,12 +737,13 @@ def _matching_folders(folder: str, wanted: Callable[[str], bool], plan: SweepPla
             for dirpath, dirs, files in os.walk(entry, onerror=_raise_walk_error):
                 for child in dirs + files:
                     path = os.path.join(dirpath, child)
+                    st = os.lstat(path)
                     if _is_recovery(child):
                         plan.problems.append(_recovery_problem(path))
-                    elif stat.S_ISLNK(os.lstat(path).st_mode):
+                    elif stat.S_ISLNK(st.st_mode):
                         plan.problems.append(f"{path} is a symlink. Replace it with a real file or folder and retry")
-                for f in files:
-                    plan.problems.extend(_hard_link_problems(os.path.join(dirpath, f)))
+                    elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                        plan.add_file(PlannedFile(path, folder, os.path.join(ARCHIVE_SESSIONS, store), _identity(st)))
             matches.append(name)
         except OSError:
             plan.problems.append(f"can't read {entry}. Fix its permissions, then lock again")
@@ -765,9 +804,9 @@ def _session_stores(
         return False
 
     if accessible(settings.caches_dir):
-        plan.mcp_logs = _matching_folders(settings.caches_dir, vault_cache, plan)
+        plan.mcp_logs = _matching_folders(settings.caches_dir, "mcp-logs", vault_cache, plan)
     if accessible(settings.session_env):
-        plan.session_env = _matching_folders(settings.session_env, vault_environment, plan)
+        plan.session_env = _matching_folders(settings.session_env, "session-env", vault_environment, plan)
     if not accessible(settings.sessions_dir):
         return
     names = _store_entries(settings.sessions_dir, plan)
@@ -812,18 +851,55 @@ def _session_stores(
                 plan.paths.live_records.add(name)
                 plan.warnings.append(f"leaving {path} in place while pid {pid} is running. Quit it, then sweep again")
                 continue
-            plan.problems.extend(_hard_link_problems(path))
             companions: dict[str, tuple[int, ...]] = {}
+            has_links = before.st_nlink > 1
             for key in keys.get(match[1], []):
                 key_path = os.path.join(settings.sessions_dir, key)
                 key_stat = os.lstat(key_path)
                 if not stat.S_ISREG(key_stat.st_mode):
                     plan.problems.append(f"{key_path} is not a regular file. Check it, then lock again")
                 companions[key] = _identity(key_stat)
-                plan.problems.extend(_hard_link_problems(key_path))
-            plan.session_records[name] = SessionRecord(pid, _identity(before), companions)
+                has_links |= key_stat.st_nlink > 1
+            plan.session_records[name] = SessionRecord(pid, _identity(before), companions, has_links)
         except OSError:
             plan.problems.append(f"can't read {path} or its keys. Check permissions and symlinks, then lock again")
+
+
+def _plan_file_groups(settings: SweepSettings, plan: SweepPlan) -> None:
+    """Count only selected names. Keep the identifying record until all its keys are safe."""
+    order = TopologicalSorter[FileId]()
+    for group in plan.file_groups:
+        order.add(group)
+    source = settings.sessions_dir
+    store = os.path.join(ARCHIVE_SESSIONS, "sessions")
+    for name, record in plan.session_records.items():
+        if not record.has_links:
+            continue  # Ordinary records still move one at a time, after the folders.
+        path = os.path.join(source, name)
+        group = plan.add_file(PlannedFile(path, source, store, record.identity, name))
+        order.add(group)
+        for key, identity in record.keys.items():
+            path = os.path.join(source, key)
+            companion = plan.add_file(PlannedFile(path, source, store, identity, name))
+            if companion != group:
+                order.add(group, companion)
+    try:
+        plan.file_groups = {key: plan.file_groups[key] for key in order.static_order()}
+    except CycleError:
+        plan.problems.append("session records link to each other's keys. Replace those links with copies and retry")
+    for items in plan.file_groups.values():
+        first = items[0]
+        try:
+            st = os.lstat(first.path)
+        except FileNotFoundError as exc:
+            raise ConcurrentChangeError(first.path) from exc
+        if _identity(st) != first.identity or st.st_nlink < len(items):
+            raise ConcurrentChangeError(first.path)
+        if st.st_nlink > len(items):
+            plan.problems.append(
+                f"{first.path} has {st.st_nlink} hard links but only {len(items)} in the sweep; "
+                "remove the outside names before retrying"
+            )
 
 
 def _raise_walk_error(err: OSError) -> None:
@@ -1066,7 +1142,7 @@ class ChangeAfterCopy(ConcurrentChangeError):
 
 
 @contextmanager
-def _claim_source(src: str, before: os.stat_result, *, existing: bool = False) -> Generator[None, None, None]:
+def _claim_name(src: str, before: os.stat_result) -> Generator[tuple[str, os.stat_result], None, None]:
     """Take the name out of circulation before publishing. Never unlink the public name."""
     if _identity(os.lstat(src)) != _identity(before):
         raise ConcurrentChangeError(src)
@@ -1089,11 +1165,7 @@ def _claim_source(src: str, before: os.stat_result, *, existing: bool = False) -
         # then use the new ctime to detect writes while we sync the archive.
         if _move_identity(claimed) != _move_identity(before):
             raise ConcurrentChangeError(src)
-        yield
-        if _identity(os.lstat(recovery)) != _identity(claimed):
-            if existing:
-                raise ConcurrentChangeError(src)
-            raise ChangeAfterCopy(src)
+        yield recovery, claimed
         done = True
     finally:
         if not done:
@@ -1110,6 +1182,16 @@ def _claim_source(src: str, before: os.stat_result, *, existing: bool = False) -
         os.unlink(recovery)
 
 
+@contextmanager
+def _claim_source(src: str, before: os.stat_result, *, existing: bool = False) -> Generator[None, None, None]:
+    with _claim_name(src, before) as (recovery, claimed):
+        yield
+        if _identity(os.lstat(recovery)) != _identity(claimed):
+            if existing:
+                raise ConcurrentChangeError(src)
+            raise ChangeAfterCopy(src)
+
+
 def _link_in(tmp: str, dst: str, *, paste: bool) -> str:
     """Give ``tmp`` the name ``dst`` (or a free ``dst.N``), never replacing or following an entry."""
     target = dst
@@ -1121,8 +1203,9 @@ def _link_in(tmp: str, dst: str, *, paste: bool) -> str:
             target = _free_name(dst, paste=paste)
 
 
-def _copy_in(src: str, dst: str, before: os.stat_result, *, paste: bool) -> str:
-    """Copy regular file ``src`` into a new private file and link it in at ``dst``."""
+@contextmanager
+def _private_copy(src: str, dst: str, before: os.stat_result) -> Generator[str, None, None]:
+    """Stage the bytes once, before claiming one or more source names."""
     folder = os.path.dirname(dst)
     src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(src_fd, "rb") as inp:
@@ -1136,12 +1219,20 @@ def _copy_in(src: str, dst: str, before: os.stat_result, *, paste: bool) -> str:
                 os.fchmod(out.fileno(), stat.S_IMODE(before.st_mode))
                 os.fsync(out.fileno())
             os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
-            with _claim_source(src, before):
-                placed = _link_in(tmp, dst, paste=paste)
-                fsync_dir(folder)
-                return placed
+            yield tmp
+        except OSError as exc:
+            if exc.filename is None:
+                exc.filename = dst
+            raise
         finally:
             os.unlink(tmp)
+
+
+def _copy_in(src: str, dst: str, before: os.stat_result, *, paste: bool) -> str:
+    with _private_copy(src, dst, before) as tmp, _claim_source(src, before):
+        placed = _link_in(tmp, dst, paste=paste)
+        fsync_dir(os.path.dirname(dst))
+        return placed
 
 
 def _symlink_in(link: str, dst: str, *, paste: bool) -> str:
@@ -1201,6 +1292,91 @@ def move_file(
     if stat.S_ISREG(before.st_mode):
         return _copy_in(src, dst, before, paste=paste)
     raise FinvaultError(f"{src} is not a regular file or symlink", "move or delete it by hand, then lock again")
+
+
+def _existing_links(src: str, destinations: list[str]) -> set[str]:
+    """Reuse a partial copy only when every name of that copy is accounted for."""
+    first = destinations[0]
+    if os.path.lexists(first):
+        existing = os.lstat(first)
+        if stat.S_ISREG(existing.st_mode) and _same_content(src, first):
+            matches = {
+                dst for dst in destinations if os.path.lexists(dst) and os.path.samestat(existing, os.lstat(dst))
+            }
+            if first in matches and len(matches) == existing.st_nlink:
+                return matches
+    return set()
+
+
+def _check_record(plan: SweepPlan, folder: str, name: str) -> str:
+    """A stale record may have been replaced or its pid reused since the plan was made."""
+    record = plan.session_records[name]
+    src = os.path.join(folder, name)
+    if (
+        not stat.S_ISDIR(os.lstat(folder).st_mode)
+        or _identity(os.lstat(src)) != record.identity
+        or plan.process_table is None
+        or record.pid in plan.process_table()
+    ):
+        raise ConcurrentChangeError(src)
+    return src
+
+
+def _move_file_group(plan: SweepPlan, items: list[PlannedFile], archive: str, root: str) -> None:
+    """Claim all names and verify the entire archive group before releasing any source."""
+    items = sorted(items, key=lambda item: (item.is_record, item.path))
+    paths = [item.path for item in items]
+    before = os.lstat(paths[0])
+    if before.st_nlink != len(items):
+        raise ConcurrentChangeError(paths[0])
+    destinations: list[str] = []
+    for item in items:
+        rel = os.path.relpath(item.path, item.source)
+        if item.store != ARCHIVE_FILE_HISTORY and not stat.S_ISDIR(os.lstat(item.source).st_mode):
+            raise ConcurrentChangeError(item.source)
+        if os.path.realpath(item.path) != os.path.join(os.path.realpath(item.source), rel):
+            raise ConcurrentChangeError(item.path)
+        if _identity(os.lstat(item.path)) != item.identity or item.identity != _identity(before):
+            raise ConcurrentChangeError(item.path)
+        if item.record is not None:
+            _check_record(plan, item.source, item.record)
+        dst = os.path.join(archive, item.store, rel)
+        ensure_dir_inside(os.path.dirname(dst), root, DIR_MODE)
+        destinations.append(dst)
+
+    if len(items) == 1:
+        move_file(paths[0], destinations[0], root, allow_symlink=False, expected=items[0].identity)
+        return
+
+    existing = _existing_links(paths[0], destinations)
+    with ExitStack() as stack:
+        first = destinations[0]
+        tmp = None if existing else stack.enter_context(_private_copy(paths[0], first, before))
+        # Each rename updates the shared inode's ctime. The next claim checks
+        # against that updated identity, and a failed claim rolls back the group.
+        claimed = before
+        recoveries: list[str] = []
+        for path in paths:
+            recovery, claimed = stack.enter_context(_claim_name(path, claimed))
+            recoveries.append(recovery)
+
+        if tmp is not None:
+            first = _link_in(tmp, first, paste=False)
+        placed = [first] + [dst if dst in existing else _link_in(first, dst, paste=False) for dst in destinations[1:]]
+        copied = os.lstat(first)
+        for folder in {os.path.dirname(dst) for dst in placed}:
+            fsync_dir(folder)
+        # The private staging name, if present, also links to the new copy.
+        if not stat.S_ISREG(copied.st_mode) or copied.st_nlink != len(paths) + (tmp is not None):
+            raise ConcurrentChangeError(first)
+        if not _same_content(recoveries[0], first):
+            raise ChangeAfterCopy(paths[0])
+        for dst in placed:
+            if _identity(os.lstat(dst)) != _identity(copied):
+                raise ConcurrentChangeError(dst)
+        for recovery in recoveries:
+            if _identity(os.lstat(recovery)) != _identity(claimed):
+                raise ChangeAfterCopy(paths[0])
 
 
 def move_tree(
@@ -1509,6 +1685,10 @@ def _ensure_archive(archive_dir: str, vault_root: str, *, create: bool) -> None:
                     "finvault keeps swept data only inside the vault; move it away and run the command again",
                 )
     except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            if exc.filename is None:
+                exc.filename = archive_dir
+            raise
         raise FinvaultError(
             f"can't check the sweep archive {archive_dir}", "check its permissions, then run the command again"
         ) from exc
@@ -1564,10 +1744,24 @@ def apply_sweep(
         if os.path.lexists(src):
             move_file(src, os.path.join(archive_dir, ARCHIVE_PASTE_CACHE, f"{h}.txt"), vault_root, paste=True)
             counts["paste_files"] += 1
+    # Move groups before walking the trees so links across stores stay together.
+    try:
+        for items in plan.file_groups.values():
+            _move_file_group(plan, items, archive_dir, vault_root)
+            for item in items:
+                if item.store == ARCHIVE_FILE_HISTORY:
+                    progress.backup_files += 1
+                else:
+                    progress.session_files += 1
+                    if item.is_record:
+                        counts["session_records"] += 1
+    except FileNotFoundError as exc:
+        raise ConcurrentChangeError(exc.filename or "a linked session file") from exc
+    backups = os.path.join(archive_dir, ARCHIVE_FILE_HISTORY)
     for sid in plan.file_history:
         move_tree(
             os.path.join(settings.file_history, sid),
-            os.path.join(archive_dir, ARCHIVE_FILE_HISTORY, sid),
+            os.path.join(backups, sid),
             vault_root,
             progress=progress,
         )
@@ -1601,14 +1795,9 @@ def _move_session_stores(
             )
             progress.counts[count] += 1
     for name, record in plan.session_records.items():
-        src = os.path.join(settings.sessions_dir, name)
-        if (
-            not stat.S_ISDIR(os.lstat(settings.sessions_dir).st_mode)
-            or _identity(os.lstat(src)) != record.identity
-            or plan.process_table is None
-            or record.pid in plan.process_table()
-        ):
-            raise ConcurrentChangeError(src)
+        if record.has_links:
+            continue  # Already verified and moved with its linked files.
+        src = _check_record(plan, settings.sessions_dir, name)
         # The JSON record identifies its keys on a retry, so move it last.
         for key, identity in record.keys.items():
             move_file(

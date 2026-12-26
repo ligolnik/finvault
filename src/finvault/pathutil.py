@@ -131,6 +131,10 @@ def fsync_dir(path: str) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
+    except OSError as exc:
+        if exc.filename is None:
+            exc.filename = path
+        raise
     finally:
         os.close(fd)
 

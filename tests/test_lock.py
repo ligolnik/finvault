@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from finvault import vault
@@ -16,6 +17,142 @@ from tests.test_vault import VaultTestBase, mode
 
 
 class LockInventoryTest(VaultTestBase):
+    def test_interrupt_during_busy_retry_keeps_late_writes_for_the_next_check(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        line = {"project": cfg.folder("docs").path, "pastedContents": {"1": {"contentHash": "h"}}}
+        self.write("claude/history.jsonl", json.dumps(line) + "\n")
+        detach = platform.detach
+
+        def busy_second(device: str) -> None:
+            if len(platform.mounts) == 1:
+                raise FinvaultError("busy", exit_code=EXIT_BUSY)
+            detach(device)
+
+        def cancel(_seconds: float) -> None:
+            self.write("claude/paste-cache/h.txt", "late")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "detach", side_effect=busy_second):
+            try:
+                out = vault.lock(cfg, replace(deps, sleep=cancel))
+            except KeyboardInterrupt:
+                self.fail("lock let KeyboardInterrupt escape")
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(mode(cfg.folder("docs").path), 0)
+        self.assertEqual(out.data["written_while_locking"], {"paste_files": ["h"]})
+        pending = json.loads(Path(cfg.state_dir, "pending-sweep.json").read_text())
+        self.assertEqual(pending["unverified"], [cfg.folder("docs").path])
+        self.assertEqual(pending["paste_files"], ["h"])
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(Path(self.path("claude/paste-cache/h.txt")).exists())
+
+    def test_interrupt_after_detach_rechecks_before_relocking(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        detach = platform.detach
+
+        def detach_then_interrupt(device: str) -> None:
+            detach(device)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "detach", side_effect=detach_then_interrupt):
+            try:
+                out = vault.lock(cfg, deps)
+            except KeyboardInterrupt:
+                self.fail("lock let KeyboardInterrupt escape")
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(out.data["closed"], ["docs"])
+        self.assertEqual(out.data["still_open"], ["notes"])
+        self.assertEqual(mode(cfg.folder("docs").path), 0)
+        self.assertTrue(Path(cfg.folder("notes").path, "todo.md").is_file())
+
+    def test_interrupt_reports_files_under_a_sealed_mountpoint_without_opening_it(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        docs = cfg.folder("docs")
+        covered = Path(cfg.image_path(docs), "covered")
+        covered.chmod(0o700)
+        (covered / "stray").write_text("outside")
+        covered.chmod(0)
+        detach = platform.detach
+
+        def interrupt(device: str) -> None:
+            detach(device)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "detach", side_effect=interrupt):
+            out = vault.lock(cfg, deps)
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(out.data["closed"], ["docs"])
+        self.assertEqual(out.data["still_open"], ["notes"])
+        self.assertEqual(mode(docs.path), 0)
+        self.assertEqual(out.data["files_outside"], {docs.path: 1})
+        self.assertNotIn("not_mode_000", out.data)
+        os.chmod(docs.path, 0o700)
+        self.assertEqual(Path(docs.path, "stray").read_text(), "outside")
+
+    def test_interrupt_after_last_detach_keeps_verification_pending(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        detach = platform.detach
+
+        def interrupt_last(device: str) -> None:
+            detach(device)
+            if not platform.mounts:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "detach", side_effect=interrupt_last):
+            try:
+                out = vault.lock(cfg, deps)
+            except KeyboardInterrupt:
+                self.fail("lock let KeyboardInterrupt escape")
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(out.data["closed"], ["docs", "notes"])
+        self.assertEqual(out.data["still_open"], [])
+        self.assertEqual([mode(f.path) for f in cfg.folders], [0, 0])
+        retry = vault.lock(cfg, deps)
+        self.assertEqual(retry.exit_code, 1)
+        self.assertEqual(retry.data["traces_outside"], {"unverified": [cfg.folder("docs").path]})
+        vault.unlock(cfg, deps)
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+
+    def test_interrupt_rechecks_a_stale_listing_for_the_detach_in_flight(self) -> None:
+        cfg, platform, deps = self.setup_vault()
+        detach, attached = platform.detach, platform.attached_images
+
+        def interrupt(device: str) -> None:
+            stale = attached()
+            detach(device)
+            listing = mock.patch.object(platform, "attached_images", side_effect=[stale, attached()])
+            listing.start()
+            self.addCleanup(listing.stop)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(platform, "detach", side_effect=interrupt):
+            try:
+                out = vault.lock(cfg, deps)
+            except KeyboardInterrupt:
+                self.fail("lock let KeyboardInterrupt escape")
+        self.assertEqual(out.exit_code, 130)
+        self.assertEqual(out.data["closed"], ["docs"])
+        self.assertEqual(out.data["still_open"], ["notes"])
+        self.assertEqual(mode(cfg.folder("docs").path), 0)
+        self.assertNotEqual(mode(cfg.folder("notes").path), 0)
+
+    def test_status_distinguishes_unmigrated_files_from_a_stray_after_migration(self) -> None:
+        cfg = self.vault_config()
+        deps = fake_deps(FakePlatform())
+        vault.init(cfg, deps, "docs")
+        docs = cast(list[dict[str, object]], vault.status(cfg, deps).data["folders"])[0]
+        self.assertIs(docs["migrated"], False)
+        self.assertEqual(docs["next"], "finvault migrate docs")
+        vault.migrate(cfg, deps, "docs")
+        vault.lock(cfg, deps)
+        os.chmod(cfg.folder("docs").path, 0o700)
+        self.write("work-a/Docs/stray", "keep")
+        status = vault.status(cfg, deps)
+        docs = cast(list[dict[str, object]], status.data["folders"])[0]
+        self.assertNotIn("next", docs)
+        self.assertIn("holds files", str(status.data["warnings"]))
+
     def test_status_and_lock_find_a_busy_archive_after_every_folder_closed(self) -> None:
         cfg, platform, deps = self.setup_vault()
         vault.lock(cfg, deps)
@@ -279,6 +416,37 @@ class LockSweepTest(VaultTestBase):
         vault.unlock(cfg, deps)
         self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
         self.assertFalse(backup.exists())
+
+    def test_closed_protected_project_is_quiet_only_when_its_image_is_closed(self) -> None:
+        cfg, _platform, deps = self.with_project()
+        project = cfg.folder("sessions")
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertEqual(mode(project.path), 0)
+        for pending in (vault.status(cfg, deps).data["sweep_pending"], vault.sweep(cfg, deps, dry_run=True).data):
+            self.assertEqual(pending["problems"], [])  # type: ignore[index]
+            self.assertEqual(pending["unreadable_project_folders"], 0)  # type: ignore[index]
+        vault.unlock(cfg, deps)
+        os.chmod(project.path, 0)
+        pending = vault.status(cfg, deps).data["sweep_pending"]
+        self.assertIn("can't read", str(pending))
+
+    def test_lock_archives_hard_links_between_two_vault_sessions(self) -> None:
+        cfg, _platform, deps = self.with_project()
+        self.write("claude/projects/docs/new.jsonl", "{}\n")
+        old = Path(self.write("claude/file-history/old/f@v1", "backup"))
+        new = Path(self.path("claude/file-history/new/f@v1"))
+        new.parent.mkdir()
+        os.link(old, new)
+        pending = vault.status(cfg, deps).data["sweep_pending"]
+        self.assertEqual(pending["problems"], [])  # type: ignore[index]
+        self.assertEqual(vault.lock(cfg, deps).exit_code, 0)
+        self.assertFalse(old.exists() or new.exists())
+        vault.unlock(cfg, deps)
+        archived = Path(cfg.folder("docs").path, ".finvault-sweep/file-history")
+        first, second = archived / "old/f@v1", archived / "new/f@v1"
+        self.assertEqual(first.read_text(), "backup")
+        self.assertTrue(first.samefile(second))
+        self.assertEqual(first.stat().st_nlink, 2)
 
     def test_closed_retry_remembers_pastes_and_backups_until_an_unlocked_sweep(self) -> None:
         cfg, platform, deps = self.with_project()

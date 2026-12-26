@@ -19,6 +19,27 @@ def text(payload: dict[str, object]) -> str:
 
 
 class RenderTest(unittest.TestCase):
+    def test_session_stores_are_counted_and_late_writes_named(self) -> None:
+        counts = {"mcp_log_folders": 1, "session_env_folders": 2, "session_records": 3}
+        expected = "1 MCP log folder, 2 session-env folders, 3 session records"
+        status = text({"command": "status", "sweep_pending": counts})
+        self.assertIn("Waiting to be swept: " + expected, status)
+        traces = {"mcp_log_folders": ["-docs"], "session_env_folders": ["notes"], "session_records": ["42.json"]}
+        lock = text({"command": "lock", "sweep": counts, "written_while_locking": traces})
+        self.assertIn("Swept into the vault: " + expected, lock)
+        self.assertIn("MCP log folders: -docs", lock)
+        self.assertIn("session-env folders: notes", lock)
+        self.assertIn("session records: 42.json", lock)
+
+    def test_session_files_in_a_partial_sweep_are_separate_from_backups(self) -> None:
+        payload: dict[str, object] = {
+            "ok": False,
+            "command": "sweep",
+            "error": "changed",
+            "sweep": {"file_history_files": 1, "session_data_files": 2},
+        }
+        self.assertIn("Swept before stopping: 1 backup file, 2 session data files", text(payload))
+
     def test_status_shows_each_folder_terminals_holders_and_pending_sweep(self) -> None:
         out = text(
             {

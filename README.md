@@ -8,7 +8,7 @@ When the vault is locked, the data on disk can't be read.
 - **One image per folder,** unlocked with `hdiutil attach -mountpoint <path> -nobrowse` at the folder's own path.
 - **One passphrase per vault,** typed by hand at each unlock. All passphrase prompts require a terminal that can turn off echo. finvault refuses redirected passphrase input. It passes the value to `hdiutil` only through standard input (`-stdinpass`). It never appears on a command line, in an environment variable, in a file or in a log.
 - **Locked mountpoints** are empty folders set to mode 000, so nothing can quietly write plain text into them.
-- **Claude Code sweep:** at each lock, the vault's lines in Claude Code's shared history, paste cache and edit backups move into the vault, and the matching scratchpad folders are deleted.
+- **Claude Code sweep:** each lock moves matching history lines, pastes, edit backups, MCP logs, session environments and stale session records into the vault. It deletes matching scratch folders.
 - **Several vaults** can live on one Mac. Each has its own config, state folder and passphrase.
 
 Lock and unlock are always run by hand. finvault installs no launchd jobs, timers or login items.
@@ -69,7 +69,9 @@ Every command reads `~/.finvault/config.toml` unless you pass `--config <path>`.
 - `[sweep]`: where swept Claude Code files go and which scratchpad folders to delete.
 
 To vault a project's Claude Code transcripts and memory too, add its folder under
-`~/.claude/projects/` (the project path with `/` turned into `-`) as another `[[folders]]` entry.
+`~/.claude/projects/` as another `[[folders]]` entry. Claude Code replaces each non-alphanumeric
+character in the project path with `-`. Sessions started in subfolders, including in-repository
+worktrees, can have separate project folders. Run `status` to find any that still need migration.
 
 ### More than one vault
 
@@ -143,10 +145,13 @@ closing others. It exits `1` if any check fails, except when busy images are the
 - `mnt_leftovers` lists unexpected entries under `<state_dir>/mnt/`, even empty directories left
   after a temporary image closes. Inspect them and move them somewhere safe before retrying.
   Lock never deletes these entries.
-- `written_while_locking` lists history lines, pastes, edit backups, scratch folders or temp files
-  found after the images closed, and any paths that couldn't be checked (`unreadable`). A new backup
-  folder also counts if its session can't be traced to a different project. Close the writer, unlock
-  and lock again. Check any unidentified backups by hand before moving them.
+- `written_while_locking` lists history lines, pastes, edit backups, MCP logs, session environments
+  and records, scratch folders or temp files found after the images closed, and any paths that
+  couldn't be checked (`unreadable`). A new backup, environment or record also counts if its session
+  can't be traced to a different project. Close the writer, unlock and lock again. Check unidentified
+  files by hand before moving them.
+- If a vault session's transcript folder is outside the vault, `traces_outside` lists it after
+  closing. Add it to the config, then run `init` and `migrate` for it.
 - On an already closed vault, `traces_outside` reports outstanding traces. Lock remembers names and
   paths in [pending-sweep.json](docs/state.md) so it can check them even with the archive closed.
   If a project alias disappeared during lock, restore it so the sweep can verify the project again.
@@ -221,8 +226,37 @@ inside the vault:
 
 - `history.jsonl`: lines whose `project` is a vault folder or sits under one. The remaining lines are written back atomically (temp file, fsync, rename). If the file changes before the rename, `lock` retries and skips lines already archived. A line another session appends in the instant of the rename is read back from the old file and sorted into the archive or the new history. finvault defers Ctrl-C and SIGTERM until it has saved those lines.
 - `paste-cache/<hash>.txt`: files referenced only by the moved lines, or by lines already in the archive (so a paste left behind by an interrupted sweep is found again).
-- `file-history/<sessionId>/`: backups for sessions with a `<sessionId>.jsonl` in a vaulted `~/.claude/projects` folder.
-- Only real folders directly under `scratch_root` that match `scratch_globs` are deleted. Matching files and symlinks are left alone with a warning. A symlink at `scratch_root` blocks the sweep.
+- `file-history/<sessionId>/` holds edit backups for vault sessions.
+- `session-env/<sessionId>/` holds each vault session's environment.
+- `sessions/<pid>.json` and its `<pid>.<hex>.key` files move together for vault sessions whose process has stopped. A live process's record and keys stay in place with a warning. Quit the process and sweep again.
+- `~/Library/Caches/claude-cli-nodejs/<encoded project>/` holds a project's MCP server logs. Set `sweep.caches_dir` to override the cache root. The other stores default to paths under `sweep.claude_dir` (`~/.claude`).
+
+finvault identifies sessions by their `<sessionId>.jsonl` transcripts in vaulted project folders.
+It also checks folders whose encoded names match a vault path or start with that name and a dash.
+The paths `work-a/Docs` and `work_a/Docs` encode alike, as do `Docs/sub` and `Docs-sub`. For each
+matching folder, finvault checks each transcript's `cwd` even if the folder is in the vault.
+If a vault session's transcript folder is outside the vault, `status` warns and `lock` sweeps
+the matching stores, closes the images and exits `1`. Add the reported folder to the config,
+then run `init` and `migrate` for it. The sweep leaves transcripts in place.
+
+The sweep moves a project's entire MCP log folder only when all its transcripts identify this
+vault. It leaves other projects' folders untouched. If the transcripts are missing, inconclusive
+or point to projects both inside and outside the vault, `status` lists the folder under `problems`
+and `lock` leaves the images open. Check the transcript paths or separate the files by project
+before locking again.
+
+Scratch folders are **deleted without a backup**. In the older layout, `scratch_globs` matches names
+directly under `scratch_root`. A match that also encodes a vault path or possible subfolder must
+pass the same ownership check as MCP logs. In the newer layout, the sweep reads vault session
+transcripts for paths under `<scratch_root>/s/<digits>/` while unlocked. It deletes only the numbered
+folders those records identify, even when no globs are set. Other numbered folders stay in place.
+Only real directories are deleted. A matching file or symlink is left alone with a warning.
+A symlink at `scratch_root` or at the `s` folder needed for a match blocks the sweep.
+Check `status` or `sweep --dry-run` for counts.
+
+The sweep covers the stores listed above. It leaves shell snapshots, debug logs, plans, todos and
+the image cache alone. `restore-history` restores only history and pastes. See [the archive layout](docs/state.md)
+for the other files.
 
 The sweep follows symlinks when matching project paths, including a symlinked `claude_dir`.
 It treats composed and decomposed Unicode names as equivalent and respects each volume's case
@@ -233,10 +267,11 @@ for late writes after the images close.
 `lock` plans the sweep again after each pass and closes the images only once nothing is left to move.
 The totals include work completed before a retry. If a file keeps changing, `lock` leaves the images
 open and reports partial progress under `sweep`, including individual backups moved from unfinished
-sessions (`file_history_files`). If a source changes again after its archive copy is saved,
+sessions (`file_history_files`) and individual MCP log, environment, record and key files moved
+(`session_data_files`). If a source changes again after its archive copy is saved,
 `copies_retained` counts the copies kept while finvault retries the move.
 It also refuses to close anything while the sweep can't check everything it must move: a projects,
-`file-history`, `paste-cache` or scratch folder it can't read, a `file-history` session that is a symlink,
+`file-history`, `paste-cache`, session, MCP log or scratch folder it can't read, a `file-history` session that is a symlink,
 a `history.jsonl`, paste or backup with a second hard link, or a temp file a killed history rewrite or
 paste restore left behind (`.history.jsonl.*.tmp`, `paste-cache/.finvault-*.tmp`). The reasons are listed under `problems`; fix them, or
 use `lock --skip-sweep` to close without sweeping. After skipping, run `finvault unlock` and then
@@ -244,8 +279,8 @@ use `lock --skip-sweep` to close without sweeping. After skipping, run `finvault
 An unreadable archive history can hide pastes left by an interrupted sweep. It blocks the sweep,
 as does a symlink in place of a paste to be moved. If a damaged history line mentions a vault path,
 `lock` reports its line number under `problems`. Repair the line and lock again.
-Before each pass, `lsof` checks the session backup folders to be moved. An open backup stops the
-sweep with exit `3` and the process listed under `busy`. Quit the process and try again.
+Before each pass, `lsof` checks the session backup, environment and MCP log folders to be moved,
+as well as each selected session record and key. An open file stops the sweep with exit `3` and the process listed under `busy`. Quit the process and try again.
 finvault copies each file privately, renames the source beside itself and checks that it still
 matches the file it copied. Only then does it link the copy into the archive without following
 a symlink at the destination, sync the folder and remove the renamed source.
@@ -304,10 +339,10 @@ readable outside the vault until the next sweep.
 
 - **Protected:** while locked, the images hold no plain text, and every mountpoint is an empty mode-000 folder. Other programs and agents running as you can't read the vault.
 - **Not protected:** while unlocked, anything running as you can read the vault.
-- **Known limits of the sweep:** a process that opens `history.jsonl` after the `lsof` check and keeps it open across the rename (a window of milliseconds) loses what it appends afterwards. A process that opens a backup after its check can likewise lose writes it makes after removal.
+- **Known limits of the sweep:** a process that opens `history.jsonl` after the `lsof` check and keeps it open across the rename (a window of milliseconds) loses what it appends afterwards. A process that opens a backup or session file after its check can likewise lose writes it makes after removal.
   Lines appended during the history rename can be lost if both disks are full, or if a crash,
   power loss or SIGKILL stops finvault between the rename and saving those lines.
-- The sweep copies only the contents, mode and timestamps of backups and pastes. Resource forks and extended attributes are lost.
+- The sweep copies only file contents, mode and timestamps for backups, pastes, logs and session data. Resource forks and extended attributes are lost.
 - A paste that becomes shared during the history rewrite moves into the vault. When two vaults share a paste, only the vault that holds the file can restore it on its own.
 - By default, finvault sizes an image from the folder's current disk usage. Sparse files and folders that grow past the cap may [need a larger image](#when-a-folder-outgrows-its-image).
 - **Out of scope:** a process that can already write inside the unlocked vault can swap a folder in the sweep

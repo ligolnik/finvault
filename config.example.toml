@@ -24,7 +24,7 @@ path = "~/Example/Photos"
 size = "20g"
 
 # Claude Code keeps each project's transcripts under ~/.claude/projects/<path
-# with slashes turned into dashes>. Vault that folder too so transcripts and
+# with non-alphanumeric characters turned into dashes>. Vault that folder too so transcripts and
 # memory are encrypted with the project.
 [[folders]]
 name = "docs-claude"
@@ -42,6 +42,11 @@ claude_dir = "~/.claude"
 # file_history = "~/.claude/file-history"
 # paste_cache = "~/.claude/paste-cache"
 # projects_dir = "~/.claude/projects"
-# Scratchpad folders to delete at each lock: glob patterns for names directly
-# under scratch_root (default /private/tmp/claude-<your uid>).
+# sessions_dir = "~/.claude/sessions"
+# session_env = "~/.claude/session-env"
+# The MCP log cache has a separate root, independent of claude_dir.
+# caches_dir = "~/Library/Caches/claude-cli-nodejs"
+# Older scratch folders match these globs directly under scratch_root
+# (default /private/tmp/claude-<your uid>). The sweep also deletes numbered
+# s/<id> folders identified by paths in vault transcripts, even without globs.
 scratch_globs = ["*Example-Docs*", "*Example-Photos*"]

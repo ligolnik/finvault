@@ -1026,7 +1026,7 @@ def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, obje
     warned: set[str] = set()
     for attempt in range(1, SWEEP_ATTEMPTS + 2):
         try:
-            plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive_dir)
+            plan = sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive_dir, process_table=deps.platform.process_parents)
             for warning in plan.warnings:
                 if warning not in warned:
                     deps.warn(warning)
@@ -1044,6 +1044,12 @@ def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, obje
                 break
             for sid in plan.file_history:
                 _require_backups_released(os.path.join(cfg.sweep.file_history, sid), deps)
+            for folder, names in ((cfg.sweep.caches_dir, plan.mcp_logs), (cfg.sweep.session_env, plan.session_env)):
+                for name in names:
+                    _require_idle(deps, os.path.join(folder, name), recursive=True)
+            for name, record in plan.session_records.items():
+                for filename in (name, *record.keys):
+                    _require_idle(deps, os.path.join(cfg.sweep.sessions_dir, filename), recursive=False)
             if plan.vaulted:
                 _require_history_released(cfg, deps)
             try:
@@ -1055,10 +1061,12 @@ def _run_sweep(cfg: Config, deps: Deps, *, command: str) -> tuple[dict[str, obje
             if isinstance(exc, sw.ChangeAfterCopy):
                 progress.counts["copies_retained"] += 1
             if attempt >= SWEEP_ATTEMPTS:
-                if progress.counts.total() or progress.backup_files:
+                if progress.counts.total() or progress.backup_files or progress.session_files:
                     partial = progress.report()
                     if progress.backup_files:
                         partial["file_history_files"] = progress.backup_files
+                    if progress.session_files:
+                        partial["session_data_files"] = progress.session_files
                     raise ConcurrentChangeError(exc.path, swept=partial, command=command) from exc
                 raise ConcurrentChangeError(exc.path, unchanged=True) from exc
             deps.sleep(SWEEP_RETRY_SEC)
@@ -1082,10 +1090,12 @@ def _require_archive_unlocked(cfg: Config, att: dict[str, Attached], *, locking:
 
 # Values are identifiers or paths only. Never persist a plan, history lines or file contents.
 PendingSweep = dict[str, set[str]]
+_PENDING_NAMES = frozenset(
+    {"paste_files", "file_history_folders", "mcp_log_folders", "session_env_folders", "session_records"}
+)
 _PENDING_KEYS = frozenset(
     {
-        "paste_files",
-        "file_history_folders",
+        *_PENDING_NAMES,
         "history",
         "projects",
         "scratch_folders",
@@ -1120,7 +1130,7 @@ def _load_pending(cfg: Config) -> PendingSweep:
         for name in names:
             if not isinstance(name, str) or not name or "\x00" in name:
                 raise FinvaultError(f"invalid pending sweep name in {path}", hint)
-            if key in ("paste_files", "file_history_folders"):
+            if key in _PENDING_NAMES:
                 if "/" in name or name in (".", ".."):
                     raise FinvaultError(f"invalid pending sweep name in {path}", hint)
             elif not os.path.isabs(name):
@@ -1155,20 +1165,24 @@ def _save_pending(cfg: Config, pending: PendingSweep) -> None:
 
 def _check_traces(
     cfg: Config,
+    deps: Deps,
     pending: PendingSweep,
     plan: sw.SweepPlan | None,
-    initial_backups: set[str] | None,
+    check: sw.SessionCheck,
 ) -> dict[str, object]:
     """A closed image hides the archive's hashes and the projects' session ids."""
     assert cfg.sweep is not None
     sessions = pending.get("file_history_folders", set())
     pastes = pending.get("paste_files", set())
     projects = pending.get("projects", set())
-    if plan is not None:
-        # Re-evaluate unresolved backups against fresh project membership. A
-        # transcript for an unrelated project may only have appeared since lock.
-        if initial_backups is not None:
-            initial_backups = initial_backups - sessions
+    # Recheck unresolved names. A transcript for another project may have
+    # appeared since the last lock. Saved names never authorize a move.
+    check.environments -= pending.get("session_env_folders", set())
+    check.records -= pending.get("session_records", set())
+    if plan is None:
+        check.pending_logs = pending.get("mcp_log_folders", set())
+    else:
+        check.backups -= sessions
         sessions = plan.session_ids
         pastes = pastes | plan.paste_hashes
     left = sw.traces_left(
@@ -1177,8 +1191,9 @@ def _check_traces(
         sessions,
         pastes,
         before_close=plan.paths if plan is not None else None,
-        initial_backups=initial_backups,
+        check=check,
         pending_projects=projects,
+        process_table=deps.platform.process_parents,
     )
     if plan is None:
         # Restoring access to a cache doesn't recover the identifiers hidden
@@ -1191,23 +1206,28 @@ def _check_traces(
         remaining = {p for p in pending.get(key, set()) if os.path.lexists(p)}
         if remaining:
             left[key] = sorted(remaining | {str(p) for p in as_list(left.get(key)) or []})
+    if projects:
+        pending["projects"] = projects
     if left:
+        if check.incomplete:
+            # Store checks may fail after detach. A closed retry lacks the
+            # transcripts needed to verify them even if access returns.
+            pending.setdefault("unverified", set()).add(cfg.folder(cfg.sweep.archive_folder).path)
         # A damaged line is reported under problems. Persist only the history path.
-        if "history_lines" in left or "problems" in left:
+        if "history_lines" in left or check.damaged_history:
             pending.setdefault("history", set()).add(cfg.sweep.history)
-            if projects:
-                pending["projects"] = projects
         for key, value in left.items():
             if key in _PENDING_KEYS:
                 pending.setdefault(key, set()).update(str(n) for n in as_list(value) or [])
-        _save_pending(cfg, pending)
+        if pending or plan is not None:
+            _save_pending(cfg, pending)
     return left
 
 
 @_exclusive
 def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = False) -> Outcome:
     check_state(cfg)
-    initial_backups = sw.backup_names(cfg.sweep) if cfg.sweep and not skip_sweep else None
+    check = sw.SessionCheck.capture(cfg.sweep) if cfg.sweep and not skip_sweep else None
     att = _lock_images(cfg, deps.platform.attached_images())
     attached_folders = {f.name: f for f in cfg.folders if f.name in att}
 
@@ -1297,8 +1317,11 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     if files:
         data["files_outside"] = files
     left: dict[str, object] = {}
-    if cfg.sweep is not None and not skip_sweep:
-        left = _check_traces(cfg, pending, last_plan, initial_backups)
+    outside = list(last_plan.paths.outside_projects.values()) if last_plan is not None else []
+    if outside:
+        data["traces_outside"] = {"problems": outside}
+    if cfg.sweep is not None and check is not None:
+        left = _check_traces(cfg, deps, pending, last_plan, check)
         if "unreadable" in left:
             deps.warn("check permissions on the unreadable paths, then unlock and lock again")
         if "history_lines" in left and "projects" in pending:
@@ -1321,7 +1344,7 @@ def lock(cfg: Config, deps: Deps, *, force: bool = False, skip_sweep: bool = Fal
     # Every remaining attachment is already in failed. A closed folder with
     # the wrong mode is an independent failure, even if another image is busy.
     code = EXIT_OK
-    if left or files or unprotected or leftovers or any(name not in att_after for name in not_locked):
+    if left or outside or files or unprotected or leftovers or any(name not in att_after for name in not_locked):
         code = EXIT_FAILURE
     elif failed:
         code = EXIT_BUSY if all(item.get("busy") for item in failed) else EXIT_FAILURE
@@ -1368,7 +1391,7 @@ def status(cfg: Config, deps: Deps) -> Outcome:
     if cfg.sweep is not None:
         history_holders = _busy_report(_history_holders(cfg, deps))
         try:
-            plan = _preview_sweep(cfg, att)
+            plan = _preview_sweep(cfg, deps, att)
             pending = plan.counts()
             warnings.extend(plan.warnings)
         except ConcurrentChangeError:
@@ -1419,12 +1442,12 @@ def _require_sweep(cfg: Config) -> None:
         raise FinvaultError(f"{cfg.config_path} has no [sweep] section", "add one (see config.example.toml)")
 
 
-def _preview_sweep(cfg: Config, att: dict[str, Attached]) -> sw.SweepPlan:
+def _preview_sweep(cfg: Config, deps: Deps, att: dict[str, Attached]) -> sw.SweepPlan:
     """A closed archive is intentionally inaccessible. Only check its index when unlocked."""
     assert cfg.sweep is not None
     folder = cfg.folder(cfg.sweep.archive_folder)
     archive = cfg.sweep_archive_dir() if is_unlocked_at_path(folder, att.get(folder.name)) else None
-    return sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive)
+    return sw.plan_sweep(cfg.sweep, cfg.vault_paths(), archive, process_table=deps.platform.process_parents)
 
 
 def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:
@@ -1433,7 +1456,7 @@ def sweep(cfg: Config, deps: Deps, *, dry_run: bool) -> Outcome:
         _require_sweep(cfg)
         assert cfg.sweep is not None
         if dry_run:
-            plan = _preview_sweep(cfg, attached_by_folder(cfg, deps))
+            plan = _preview_sweep(cfg, deps, attached_by_folder(cfg, deps))
             for warning in plan.warnings:
                 deps.warn(warning)
             return Outcome({"dry_run": True, **plan.counts()})
